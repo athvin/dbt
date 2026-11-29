@@ -2,19 +2,25 @@
 use super::*;
 use dbt_schemas::schemas::RunResultOutput;
 
+pub(super) struct NodeExecution {
+    id: String,
+    pub(super) opened: bool,
+}
+
 impl DuckFleetSidecarClient {
-    pub(super) fn remember_result_run(&self, invocation: &str, node: &str, run: &str) {
+    /// Compilation, execution and adapter reconnects can open separate SQL
+    /// sessions for the one node result that dbt records in this invocation.
+    pub(super) fn node_run_id(&self, key: &(String, String)) -> String {
         self.result_runs
             .lock()
             .unwrap()
-            .entry((invocation.to_owned(), node.to_owned()))
-            .and_modify(|previous| {
-                if previous.as_deref() != Some(run) {
-                    // The final artifact has only the node ID. It cannot distinguish these attempts.
-                    *previous = None;
-                }
+            .entry(key.clone())
+            .or_insert_with(|| NodeExecution {
+                id: Uuid::new_v4().to_string(),
+                opened: false,
             })
-            .or_insert_with(|| Some(run.to_owned()));
+            .id
+            .clone()
     }
 
     pub(super) fn send_node_results(
@@ -26,7 +32,11 @@ impl DuckFleetSidecarClient {
         let results: Vec<_> = nodes
             .iter()
             .filter_map(|node| {
-                let run = pending.remove(&(invocation.to_owned(), node.unique_id.clone()))??;
+                let execution = pending.remove(&(invocation.to_owned(), node.unique_id.clone()))?;
+                if !execution.opened {
+                    return None;
+                }
+                let run = execution.id;
                 Some(json!({"model_id": node.unique_id, "model_run_id": run,
                         "status": node.status, "failures": node.failures}))
             })

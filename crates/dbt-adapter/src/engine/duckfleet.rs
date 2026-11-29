@@ -119,7 +119,7 @@ pub struct DuckFleetSidecarClient {
     sessions: Mutex<HashMap<SessionKey, DuckFleetSession>>,
     session_tags: JsonMap<String, JsonValue>,
     // Only send verdicts for executions opened by this authenticated gateway client.
-    result_runs: Mutex<HashMap<(String, String), Option<String>>>,
+    result_runs: Mutex<HashMap<(String, String), results::NodeExecution>>,
     /// Resolved per-node `meta.platform` for the first open and any reconnect.
     pending_platform: Mutex<HashMap<String, JsonValue>>,
     groups: Mutex<HashMap<String, String>>,
@@ -306,7 +306,9 @@ impl DuckFleetSidecarClient {
             SessionKey::Worker(_) | SessionKey::Catalog => ("dbt", json!({})),
         };
         let invocation = self.current_invocation_id();
-        let run = matches!(key, SessionKey::Node(_)).then(|| uuid::Uuid::new_v4().to_string());
+        let run_key =
+            matches!(key, SessionKey::Node(_)).then(|| (invocation.clone(), name.to_owned()));
+        let run = run_key.as_ref().map(|key| self.node_run_id(key));
         let session_id = self.open_session(name, platform, &invocation, run.as_deref())?;
         let mut sessions = self.sessions.lock().unwrap();
         // Concurrent catalog readers can race to open their first session.
@@ -322,8 +324,10 @@ impl DuckFleetSidecarClient {
             execution: Arc::new(Mutex::new(false)),
         };
         // Only a session retained by this client can have executed this node's SQL.
-        if let Some(run) = &run {
-            self.remember_result_run(&invocation, name, run);
+        if let Some(run_key) = run_key
+            && let Some(execution) = self.result_runs.lock().unwrap().get_mut(&run_key)
+        {
+            execution.opened = true;
         }
         sessions.insert(key.clone(), session.clone());
         Ok(session)
@@ -1091,6 +1095,24 @@ mod tests {
             id: id.to_string(),
             execution: Arc::new(Mutex::new(false)),
         }
+    }
+
+    #[test]
+    fn model_run_id_spans_sessions_and_separates_invocations_and_nodes() {
+        let client =
+            DuckFleetSidecarClient::new("http://localhost".into(), "unused".into(), JsonMap::new());
+        let first = ("build-one".to_string(), "unit_test.demo.sales".to_string());
+        let id = client.node_run_id(&first);
+        assert_eq!(id, client.node_run_id(&first));
+        assert!(!client.result_runs.lock().unwrap()[&first].opened);
+        assert_ne!(
+            id,
+            client.node_run_id(&("build-two".into(), first.1.clone()))
+        );
+        assert_ne!(
+            id,
+            client.node_run_id(&(first.0.clone(), "unit_test.demo.cost".into()))
+        );
     }
 
     #[test]
