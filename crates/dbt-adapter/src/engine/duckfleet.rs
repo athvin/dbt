@@ -1099,8 +1099,7 @@ mod tests {
 
     #[test]
     fn model_run_id_spans_sessions_and_separates_invocations_and_nodes() {
-        let client =
-            DuckFleetSidecarClient::new("http://localhost".into(), "unused".into(), JsonMap::new());
+        let client = DuckFleetSidecarClient::new("http://localhost", "unused");
         let first = ("build-one".to_string(), "unit_test.demo.sales".to_string());
         let id = client.node_run_id(&first);
         assert_eq!(id, client.node_run_id(&first));
