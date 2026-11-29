@@ -1,0 +1,7 @@
+kind: Fixes
+body: A DuckFleet model whose render phase opened a transaction (for example dbt_utils.date_spine) no longer fails with "cannot start a transaction within a transaction" when another node used its worker thread in between.
+time: 2026-11-29T15:00:00.000000+00:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

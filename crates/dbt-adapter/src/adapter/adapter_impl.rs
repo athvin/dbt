@@ -964,7 +964,7 @@ impl AdapterImpl {
                 && !transaction_open
                 && transaction_boundary(sql).is_none()
             {
-                execute_query_with_retry(
+                match execute_query_with_retry(
                     engine.clone(),
                     state,
                     conn.as_mut(),
@@ -974,7 +974,33 @@ impl AdapterImpl {
                     &options,
                     false,
                     token.clone(),
-                )?;
+                ) {
+                    Ok(_) => {}
+                    // DuckFleet keys a gateway session by node, so a transaction already open on
+                    // this node's session is this node's own: the one its render phase began
+                    // (e.g. the `run_query` in `dbt_utils.date_spine`), which this thread's
+                    // open-transaction slot lost track of when another node retired the
+                    // thread's connection object while the session survived. The refused BEGIN
+                    // has aborted it, so roll it back and begin again: the treatment the
+                    // shared-connection path gives a transaction another node left open, and the
+                    // render phase only reads (athvin/duck-fleet#251).
+                    Err(err) if adapter_type == DuckFleet && is_nested_transaction_error(&err) => {
+                        for control in ["rollback", "begin"] {
+                            execute_query_with_retry(
+                                engine.clone(),
+                                state,
+                                conn.as_mut(),
+                                ctx,
+                                control,
+                                /* retry_limit = */ 1,
+                                &options,
+                                false,
+                                token.clone(),
+                            )?;
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
                 transaction_open = true;
                 if session_transaction.is_none() {
                     set_open_transaction(node_id.clone());
@@ -5824,6 +5850,12 @@ pub(crate) enum TransactionBoundary {
 /// The driver reports that as a `Driver` error with a SQLSTATE. A cancelled request (SQLSTATE
 /// 57014) or an error without a SQLSTATE, such as a dropped connection, leaves the session in an
 /// unknown state.
+/// DuckDB's refusal of a `BEGIN` on a session that is already inside a transaction.
+fn is_nested_transaction_error(err: &AdapterError) -> bool {
+    err.to_string()
+        .contains("cannot start a transaction within a transaction")
+}
+
 fn is_server_error(err: &AdapterError) -> bool {
     err.kind() == AdapterErrorKind::Driver && err.sqlstate() != "00000"
 }
@@ -6834,6 +6866,21 @@ mod tests {
             b"57014"
         )));
         assert!(!is_server_error(&err(AdapterErrorKind::Driver, b"00000")));
+    }
+
+    #[test]
+    fn nested_transaction_error_is_recognised_only_for_duckdb_s_refusal() {
+        let nested = AdapterError::new(
+            AdapterErrorKind::Driver,
+            "DuckFleet gateway: TransactionContext Error: cannot start a transaction within a \
+             transaction: Error code 1",
+        );
+        assert!(is_nested_transaction_error(&nested));
+        let aborted = AdapterError::new(
+            AdapterErrorKind::Driver,
+            "TransactionContext Error: Current transaction is aborted (please ROLLBACK)",
+        );
+        assert!(!is_nested_transaction_error(&aborted));
     }
 
     #[test]
