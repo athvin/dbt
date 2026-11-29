@@ -97,7 +97,14 @@ jobs:
           shared-key: duckfleet-release-${{ matrix.runner }}-${{ matrix.arch }}
 
       - name: Build dbt (release)
-        run: cargo build --release --locked --bin dbt
+        shell: bash
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/duckfleet-v*) DUCKFLEET_ADAPTER_VERSION=${GITHUB_REF_NAME#duckfleet-v} ;;
+            *) DUCKFLEET_ADAPTER_VERSION=dev-${GITHUB_SHA:0:12} ;;
+          esac
+          export DUCKFLEET_ADAPTER_VERSION
+          cargo build --release --locked --bin dbt
 
       - name: Package
         id: package
