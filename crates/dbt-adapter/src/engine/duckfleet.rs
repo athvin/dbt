@@ -11,6 +11,10 @@
 //! `dbt-compilation`) to a [`crate::engine::SidecarEngine`] holding this client,
 //! so the engine's `execute`/introspection calls become gateway calls.
 //!
+//! Anonymous dbt work, including model and audit schema creation, opens a
+//! separate persistent connection on each blocking worker. Catalog reads use
+//! their own session. Both appear as `dbt` in the gateway history.
+//!
 //! ## Session-lifecycle design (approach "a": session-per-node registry)
 //!
 //! We considered two ways to keep per-model compute correct while keeping a
@@ -296,8 +300,8 @@ impl DuckFleetSidecarClient {
         };
         let session_id = self.open_session(name, platform)?;
         let mut sessions = self.sessions.lock().unwrap();
-        // A concurrent opener for the same key is not expected (one model = one
-        // thread), but if it happened, keep the first and close ours.
+        // Concurrent catalog readers can race to open their first session.
+        // Retain the winner and close the unused session outside the map lock.
         if let Some(existing) = sessions.get(key) {
             let existing = existing.clone();
             drop(sessions);
