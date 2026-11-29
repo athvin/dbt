@@ -2583,7 +2583,7 @@ impl DbtProjectCompilation {
         let task_runner = TaskRunner::new(
             hooks,
             adapter.clone(),
-            adapter_store,
+            Arc::clone(&adapter_store),
             resolved_state,
             jinja_env,
             schema_store.clone(),
@@ -2710,6 +2710,15 @@ impl DbtProjectCompilation {
         // indefinitely. The task-runner sidecar is shut down separately in
         // did_collect_all_run_task_results via ext.local_engine.shutdown().
         if let Some(client) = &sidecar_client {
+            let _ = client.shutdown();
+        }
+
+        // DuckFleet builds its gateway client inside the adapter factory, including
+        // for ordinary runs without an explicit sidecar execution mode. A healthy
+        // invocation can release its pod as soon as the last task finishes.
+        if let Some(adapter) = adapter_store.get_built(AdapterType::DuckFleet)
+            && let Some(client) = adapter.engine().sidecar_client()
+        {
             let _ = client.shutdown();
         }
 
