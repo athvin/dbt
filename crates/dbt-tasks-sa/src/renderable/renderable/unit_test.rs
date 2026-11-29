@@ -1119,9 +1119,13 @@ fn infer_unit_test_expected_schema(
     // rendered for the default's dialect.
     // ClickHouse: the probe's session-scoped TEMPORARY table is invisible to
     // introspection (never in system.columns), so infer via the query schema.
+    // DuckFleet: duckdb__make_temp_relation strips the schema, so the temp-table
+    // probe failed with "expect schema as string", and a unit test must leave
+    // nothing behind on the gateway (athvin/duck-fleet#251).
     let materialization = if unit_test.node_adapter() == AdapterType::DuckDB
         || unit_test.node_adapter() == AdapterType::ClickHouse
         || unit_test.node_adapter() == AdapterType::MotherDuck
+        || unit_test.node_adapter() == AdapterType::DuckFleet
         || options.use_query_schema_fallback
     {
         r#"
