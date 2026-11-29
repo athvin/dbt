@@ -29,6 +29,47 @@ git fetch https://github.com/dbt-labs/dbt.git main:refs/remotes/upstream/main
 git diff --stat "$(git merge-base duckfleet-adapter upstream/main)" duckfleet-adapter
 ```
 
+## Select a persistent pool for a model
+
+Use the pool name configured by your operator. The model and its hooks share a
+gateway session pinned to that pool.
+
+```yaml
+models:
+  my_project:
+    marts:
+      +meta:
+        platform:
+          pool: finance-west
+          memory: 4Gi
+```
+
+On a named pool, optional CPU, memory and disk settings are minimum requirements.
+With only resource settings, the gateway provisions an isolated pod. Omitting
+all four settings selects the default persistent pool. An unknown or undersized
+pool returns an invalid request, an unauthorized pool returns a policy refusal,
+and a known pool without eligible workers returns a temporary placement failure.
+The adapter retries temporary placement failures on the selected pool.
+
+### Tags on dbt nodes
+
+Set string tags on `meta.platform.tags` in the project, on a folder, or on
+individual models, seeds, snapshots and tests. Each key inherits independently.
+For example, a model in the following folder inherits both `team` and
+`cost_center`. An inline `config(meta={'platform': {'tags': {'team': 'risk'}}})`
+on one model overrides its team and preserves the cost center.
+
+```yaml
+models:
+  my_project:
+    +meta: {platform: {tags: {cost_center: analytics}}}
+    marts:
+      +meta: {platform: {tags: {team: finance}}}
+```
+
+The adapter sends the resolved map when opening the node's session. The
+gateway applies its tag limits and records that map on the node's statements.
+
 ## Keeping up with upstream
 
 **How often.** Sync on every upstream v2 release, and at least weekly. The

@@ -1,10 +1,8 @@
 use dbt_adapter_core::AdapterType;
 use dbt_proc_macros::{DefaultTo, WarehouseScope};
 use dbt_yaml::DbtSchema;
-use serde::{Deserialize, Serialize};
-// Type aliases for clarity
-type YmlValue = dbt_yaml::Value;
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,6 +28,49 @@ use crate::schemas::serde::{
     IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrInteger, bool_or_string_bool,
     f64_or_string_f64, hours_to_expiration_or_string_omissible, u64_or_string_u64,
 };
+
+// Type aliases for clarity
+type YmlValue = dbt_yaml::Value;
+
+/// DuckFleet tags merge by key at each dbt config level. Resource settings keep
+/// their usual node-level replacement semantics.
+pub(crate) fn inherit_platform_tags(
+    adapter: AdapterType,
+    child: &mut Option<IndexMap<String, YmlValue>>,
+    parent: &Option<IndexMap<String, YmlValue>>,
+) {
+    match adapter {
+        AdapterType::DuckFleet => {}
+        _ => return,
+    }
+    let Some(parent_tags) = parent
+        .as_ref()
+        .and_then(|m| m.get("platform"))
+        .and_then(YmlValue::as_mapping)
+        .and_then(|m| m.get("tags"))
+        .filter(|t| t.as_mapping().is_some())
+    else {
+        return;
+    };
+    let Some(platform) = child
+        .as_mut()
+        .and_then(|m| m.get_mut("platform"))
+        .and_then(YmlValue::as_mapping_mut)
+    else {
+        return;
+    };
+    if let Some(tags) = platform.get_mut("tags") {
+        if let (Some(source), Some(target)) = (parent_tags.as_mapping(), tags.as_mapping_mut()) {
+            for (key, value) in source {
+                if !target.contains_key(key) {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    } else {
+        platform.insert(YmlValue::string("tags".to_owned()), parent_tags.clone());
+    }
+}
 
 #[track_caller]
 pub fn log_state_mod_diff<I>(unique_id: impl AsRef<str>, node_type: impl AsRef<str>, checks: I)
@@ -1820,6 +1861,24 @@ pub(crate) fn unrendered_value_eq(a: Option<&YmlValue>, b: Option<&YmlValue>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duckfleet_inherits_tags_per_key_without_changing_other_platform_settings() {
+        let parent=serde_json::from_value(serde_json::json!({"platform":{"pool":"parent","tags":{"team":"finance","tier":"prod"}}})).unwrap();
+        let initial: Option<IndexMap<String, YmlValue>> = serde_json::from_value(
+            serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk"}}}),
+        )
+        .unwrap();
+        let mut child = initial.clone();
+        inherit_platform_tags(AdapterType::DuckFleet, &mut child, &parent);
+        assert_eq!(
+            serde_json::to_value(&child).unwrap(),
+            serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk","tier":"prod"}}})
+        );
+        let mut other = initial.clone();
+        inherit_platform_tags(AdapterType::Snowflake, &mut other, &parent);
+        assert_eq!(other, initial);
+    }
 
     #[test]
     fn test_take_databricks_catalog_alias_moves_catalog_when_database_unset() {

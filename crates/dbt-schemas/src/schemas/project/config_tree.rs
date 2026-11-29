@@ -310,7 +310,7 @@ impl<T: ResolvableConfig<T>> NodeTrees<'_, T> {
         for c in configs.iter().flatten() {
             let mut c = (*c).clone();
             c.canonicalize_adapter_aliases(self.alias_adapter);
-            c.default_to(&config);
+            c.default_to_for_adapter(&config, self.alias_adapter);
             config = c;
         }
         config
@@ -321,7 +321,7 @@ impl<T: ResolvableConfig<T>> NodeTrees<'_, T> {
         if let Some(root) = self.root {
             let mut root_config = root.get_config_for_fqn(fqn).clone();
             root_config.canonicalize_adapter_aliases(self.alias_adapter);
-            root_config.default_to(config);
+            root_config.default_to_for_adapter(config, self.alias_adapter);
             *config = root_config;
         }
     }
@@ -558,7 +558,7 @@ impl<T: ResolvableConfig<T>> ProjectConfigResolver<T> {
             let mut call = (*call).clone();
             call.canonicalize_adapter_aliases(alias_adapter);
             if let Some(prev) = &folded {
-                call.default_to(prev);
+                call.default_to_for_adapter(prev, alias_adapter);
             }
             folded = Some(call);
         }
@@ -779,7 +779,7 @@ where
     // Canonicalize this level's own config source before merging with its (already-canonical)
     // parent, per-layer. [dbt-core `credentials.translate_aliases`]
     child_config.canonicalize_adapter_aliases(default_adapter);
-    child_config.default_to(parent_config);
+    child_config.default_to_for_adapter(parent_config, default_adapter);
     let mut children = IndexMap::new();
 
     // Handle additional properties generically - each child inherits from current config

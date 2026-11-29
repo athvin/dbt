@@ -430,6 +430,10 @@ pub trait ResolvableConfig<T>:
 
     fn default_to(&mut self, parent: &T);
 
+    fn default_to_for_adapter(&mut self, parent: &T, _adapter: AdapterType) {
+        self.default_to(parent);
+    }
+
     /// Returns whether this node is enabled, defaulting to `true` if unset.
     fn get_enabled_with_default(&self) -> bool;
 

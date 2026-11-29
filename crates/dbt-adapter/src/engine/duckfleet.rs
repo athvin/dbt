@@ -3,8 +3,8 @@
 //! DuckFleet is a DuckDB-flavored adapter whose statements do NOT run against a
 //! local ADBC driver; they are routed over HTTP to a remote DuckFleet gateway,
 //! which pins each session to a DuckDB worker sharing one DuckLake. A model's
-//! `meta.platform` (`cpu`/`memory`/`disk`) sizes a dedicated pod; a model that
-//! names none runs on the operator's default persistent DuckDB.
+//! `meta.platform.pool` selects an existing persistent pool. Resource fields
+//! (`cpu`/`memory`/`disk`) size an isolated pod when the pool is omitted.
 //!
 //! This module provides [`DuckFleetSidecarClient`], a blocking HTTP client that
 //! implements [`SidecarClient`]. `AdapterType::DuckFleet` is wired (in
@@ -92,9 +92,8 @@ pub struct DuckFleetSidecarClient {
     /// session (always persistent; it never carries a compute size). Each session
     /// serializes execution because the gateway permits one outstanding statement.
     sessions: Mutex<HashMap<String, DuckFleetSession>>,
-    /// node_id -> the `compute` JSON resolved from that node's `meta.platform`,
-    /// captured in `new_connection` and consumed the first time the session opens.
-    pending_compute: Mutex<HashMap<String, JsonValue>>,
+    /// Resolved per-node `meta.platform` for the first open and any reconnect.
+    pending_platform: Mutex<HashMap<String, JsonValue>>,
     /// The dbt `invocation_id`, learned from the first `State`/`QueryCtx` that
     /// carries one. Until then (or if dbt never supplies one) sessions use
     /// `fallback_invocation_id`, a UUID minted for this client (one per process).
@@ -132,7 +131,7 @@ impl DuckFleetSidecarClient {
             auth_header,
             agent,
             sessions: Mutex::new(HashMap::new()),
-            pending_compute: Mutex::new(HashMap::new()),
+            pending_platform: Mutex::new(HashMap::new()),
             invocation_id: Mutex::new(None),
             fallback_invocation_id: uuid::Uuid::new_v4().to_string(),
             me: me.clone(),
@@ -165,12 +164,12 @@ impl DuckFleetSidecarClient {
     /// Open a gateway session with the given `compute` (empty object = persistent)
     /// and return its `session_id`, retrying transient placement/transport
     /// refusals until [`OPEN_RETRY_SECS`] elapses.
-    fn open_session(&self, connection_name: &str, compute: JsonValue) -> AdapterResult<String> {
+    fn open_session(&self, connection_name: &str, platform: JsonValue) -> AdapterResult<String> {
         // One session = one node execution, so a fresh model_run_id per open.
         let model_run_id = (connection_name != "dbt").then(|| uuid::Uuid::new_v4().to_string());
         let body = session_open_body(
             connection_name,
-            compute,
+            platform,
             &self.current_invocation_id(),
             model_run_id.as_deref(),
         );
@@ -238,15 +237,15 @@ impl DuckFleetSidecarClient {
         if let Some(session) = self.sessions.lock().unwrap().get(key) {
             return Ok(session.clone());
         }
-        let compute = self
-            .pending_compute
+        let platform = self
+            .pending_platform
             .lock()
             .unwrap()
             .get(key)
             .cloned()
             .unwrap_or_else(|| json!({}));
         let name = if key.is_empty() { "dbt" } else { key };
-        let session_id = self.open_session(name, compute)?;
+        let session_id = self.open_session(name, platform)?;
         let mut sessions = self.sessions.lock().unwrap();
         // A concurrent opener for the same key is not expected (one model = one
         // thread), but if it happened, keep the first and close ours.
@@ -415,10 +414,7 @@ impl SidecarClient for DuckFleetSidecarClient {
         state: Option<&State>,
         node_id: Option<String>,
     ) -> AdapterResult<Box<dyn Connection>> {
-        let key = node_id.clone().unwrap_or_default();
-        self.learn_invocation_id(invocation_id_from_state(state).as_deref());
-        let compute = compute_from_state(state);
-        self.pending_compute.lock().unwrap().insert(key, compute);
+        self.note_compute(node_id.as_deref(), state);
         let client = self.me.upgrade().ok_or_else(|| {
             AdapterError::new(
                 AdapterErrorKind::Internal,
@@ -429,16 +425,19 @@ impl SidecarClient for DuckFleetSidecarClient {
     }
 
     fn note_compute(&self, node_id: Option<&str>, state: Option<&State>) {
-        let key = node_id.unwrap_or_default().to_string();
         self.learn_invocation_id(invocation_id_from_state(state).as_deref());
-        // Learn the size only until the node's session is open; once it is, the pod is
-        // fixed for the node's lifetime, and a later statement whose state carries a
-        // thinner config must not be read as a downgrade.
-        if self.sessions.lock().unwrap().contains_key(&key) {
+        let Some(key) = node_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.sessions.lock().unwrap().contains_key(key) {
             return;
         }
-        let compute = compute_from_state(state);
-        self.pending_compute.lock().unwrap().insert(key, compute);
+        if let Some(platform) = platform_from_state(state) {
+            self.pending_platform
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), platform);
+        }
     }
 
     fn shutdown(&self) -> AdapterResult<()> {
@@ -754,18 +753,13 @@ impl Drop for DuckFleetConnection {
     }
 }
 
-/// Reads a model's `config.meta.platform` (`cpu`/`memory`/`disk`) out of the
-/// Jinja `State` and builds the gateway `compute` object. Any of the three keys
-/// present → an isolated pod of that size; none present → `{}` → the persistent
-/// tier. This mirrors the server's own presence rule exactly; non-resource keys
-/// under `platform` (e.g. `tags`) are dropped, as the Python adapter did.
 /// The `POST /v1/sessions` body. The gateway records `context` on every
 /// statement of the session in `query_history`: `dbt.node_id` becomes
 /// `model_id`, `dbt.invocation_id` groups one `dbt build`, and the top-level
 /// `model_run_id` identifies this one execution of the node.
 fn session_open_body(
     connection_name: &str,
-    compute: JsonValue,
+    platform: JsonValue,
     invocation_id: &str,
     model_run_id: Option<&str>,
 ) -> JsonValue {
@@ -776,7 +770,11 @@ fn session_open_body(
     if let Some(run) = model_run_id {
         context["model_run_id"] = json!(run);
     }
-    json!({ "compute": compute, "context": context })
+    let mut body = json!({ "compute": compute_from_platform(&platform), "context": context });
+    if let Some(tags) = platform.get("tags").filter(|tags| !tags.is_null()) {
+        body["tags"] = tags.clone();
+    }
+    body
 }
 
 fn invocation_id_from_state(state: Option<&State>) -> Option<String> {
@@ -785,26 +783,24 @@ fn invocation_id_from_state(state: Option<&State>) -> Option<String> {
         .and_then(|value| value.as_str().map(str::to_string))
 }
 
-fn compute_from_state(state: Option<&State>) -> JsonValue {
-    let Some(state) = state else {
-        return json!({});
-    };
-    let platform = state
-        .lookup("model", &[])
-        .and_then(|m| m.get_attr("config").ok())
-        .and_then(|c| c.get_attr("meta").ok())
-        .and_then(|meta| meta.get_attr("platform").ok());
-    let Some(platform) = platform else {
-        return json!({});
-    };
-    if platform.is_undefined() || platform.is_none() {
-        return json!({});
+fn platform_from_state(state: Option<&State>) -> Option<JsonValue> {
+    let platform = state?
+        .lookup("model", &[])?
+        .get_attr("config")
+        .ok()?
+        .get_attr("meta")
+        .ok()?
+        .get_attr("platform")
+        .ok()?;
+    if platform.is_none() || platform.is_undefined() {
+        return None;
     }
-    let Ok(platform_json) = serde_json::to_value(&platform) else {
-        return json!({});
-    };
+    serde_json::to_value(&platform).ok()
+}
+
+fn compute_from_platform(platform_json: &JsonValue) -> JsonValue {
     let mut compute = JsonMap::new();
-    for key in ["cpu", "memory", "disk"] {
+    for key in ["pool", "cpu", "memory", "disk"] {
         if let Some(value) = platform_json.get(key)
             && !value.is_null()
         {
@@ -867,8 +863,7 @@ impl GatewayFailure {
         matches!(
             self.kind.as_deref(),
             Some("draining") | Some("starting") | Some("capacity")
-        )
-            || matches!(self.status, 502..=504)
+        ) || matches!(self.status, 502..=504)
     }
 
     fn into_adapter_error(self) -> AdapterError {
@@ -979,13 +974,36 @@ mod tests {
 
     #[test]
     fn open_body_carries_invocation_and_model_run_ids() {
-        let body = session_open_body("model.p.m", json!({"cpu": 2}), "inv-1", Some("run-1"));
+        let body = session_open_body(
+            "model.p.m",
+            json!({"cpu": 2, "tags":{"team":"finance","tier":"production"}}),
+            "inv-1",
+            Some("run-1"),
+        );
+        assert_eq!(body["tags"], json!({"team":"finance","tier":"production"}));
+        assert!(body["compute"].get("tags").is_none());
         assert_eq!(body["context"]["dbt"]["invocation_id"], "inv-1");
         assert_eq!(body["context"]["dbt"]["node_id"], "model.p.m");
         assert_eq!(body["context"]["model_run_id"], "run-1");
         assert_eq!(body["compute"]["cpu"], 2);
         let metadata = session_open_body("dbt", json!({}), "inv-1", None);
         assert!(metadata["context"].get("model_run_id").is_none());
+        assert!(metadata.get("tags").is_none());
+    }
+
+    #[test]
+    fn compute_keeps_explicit_pool_names_and_resource_minima() {
+        let pool = json!({"pool":"finance-west", "cpu":2, "memory":"4Gi"});
+        assert_eq!(compute_from_platform(&pool), pool);
+        assert_eq!(
+            compute_from_platform(&json!({"pool":"nightly"})),
+            json!({"pool":"nightly"})
+        );
+        assert_eq!(
+            compute_from_platform(&json!({"cpu":1,"tags":{"team":"a"}})),
+            json!({"cpu":1})
+        );
+        assert_eq!(compute_from_platform(&json!({"pool":null})), json!({}));
     }
 
     #[test]
