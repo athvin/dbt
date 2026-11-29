@@ -834,6 +834,15 @@ impl ResolvableConfig<SeedConfig> for SeedConfig {
         self.finalize_resolved()
     }
 
+    fn default_to_for_adapter(
+        &mut self,
+        parent: &SeedConfig,
+        adapter: dbt_adapter_core::AdapterType,
+    ) {
+        super::common::inherit_platform_tags(adapter, &mut self.meta, &parent.meta);
+        self.default_to(parent);
+    }
+
     fn default_to(&mut self, parent: &SeedConfig) {
         self.default_to_fields(parent);
     }

@@ -1434,6 +1434,15 @@ impl From<ModelConfig> for ProjectModelConfig {
 }
 
 impl ResolvableConfig<ModelConfig> for ModelConfig {
+    fn default_to_for_adapter(
+        &mut self,
+        parent: &ModelConfig,
+        adapter: dbt_adapter_core::AdapterType,
+    ) {
+        super::common::inherit_platform_tags(adapter, &mut self.meta, &parent.meta);
+        self.default_to(parent);
+    }
+
     fn default_to(&mut self, parent: &ModelConfig) {
         self.default_to_fields(parent);
     }

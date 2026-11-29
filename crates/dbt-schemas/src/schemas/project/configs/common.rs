@@ -4,6 +4,47 @@ use dbt_yaml::DbtSchema;
 use serde::{Deserialize, Serialize};
 // Type aliases for clarity
 type YmlValue = dbt_yaml::Value;
+
+/// DuckFleet tags merge by key at each dbt config level. Resource settings keep
+/// their usual node-level replacement semantics.
+pub(crate) fn inherit_platform_tags(
+    adapter: AdapterType,
+    child: &mut Option<indexmap::IndexMap<String, YmlValue>>,
+    parent: &Option<indexmap::IndexMap<String, YmlValue>>,
+) {
+    match adapter {
+        AdapterType::DuckFleet => {}
+        _ => return,
+    }
+    let Some(parent_tags) = parent
+        .as_ref()
+        .and_then(|m| m.get("platform"))
+        .and_then(YmlValue::as_mapping)
+        .and_then(|m| m.get("tags"))
+        .filter(|t| t.as_mapping().is_some())
+    else {
+        return;
+    };
+    let Some(platform) = child
+        .as_mut()
+        .and_then(|m| m.get_mut("platform"))
+        .and_then(YmlValue::as_mapping_mut)
+    else {
+        return;
+    };
+    if let Some(tags) = platform.get_mut("tags") {
+        if let (Some(source), Some(target)) = (parent_tags.as_mapping(), tags.as_mapping_mut()) {
+            for (key, value) in source {
+                if !target.contains_key(key) {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    } else {
+        platform.insert(YmlValue::string("tags".to_owned()), parent_tags.clone());
+    }
+}
+
 use indexmap::IndexMap;
 use serde_with::skip_serializing_none;
 use std::collections::BTreeMap;

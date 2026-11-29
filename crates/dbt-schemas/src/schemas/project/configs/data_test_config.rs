@@ -860,6 +860,15 @@ impl ResolvableConfig<DataTestConfig> for DataTestConfig {
         self.finalize_resolved()
     }
 
+    fn default_to_for_adapter(
+        &mut self,
+        parent: &DataTestConfig,
+        adapter: dbt_adapter_core::AdapterType,
+    ) {
+        super::common::inherit_platform_tags(adapter, &mut self.meta, &parent.meta);
+        self.default_to(parent);
+    }
+
     fn default_to(&mut self, parent: &DataTestConfig) {
         self.default_to_fields(parent);
     }
