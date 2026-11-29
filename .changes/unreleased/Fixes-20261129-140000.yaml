@@ -1,0 +1,7 @@
+kind: Fixes
+body: DuckFleet snapshots run more than once. The staging table keeps the target's schema and is committed before its columns are read, so a second run no longer fails with "expect schema as string" or merges with no columns.
+time: 2026-11-29T14:00:00.000000+00:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core
