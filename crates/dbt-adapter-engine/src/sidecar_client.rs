@@ -70,6 +70,12 @@ pub trait SidecarClient: Debug + Send + Sync {
         Ok(())
     }
 
+    /// A routing sidecar can identify a transaction by its physical session even
+    /// when a node's compilation and execution are scheduled on different threads.
+    fn session_transaction_open(&self, _node_id: Option<&str>) -> Option<bool> {
+        None
+    }
+
     /// Should be called when the adapter is dropped or the dbt run completes.
     fn shutdown(&self) -> AdapterResult<()>;
 

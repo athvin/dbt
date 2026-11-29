@@ -566,7 +566,11 @@ pub(crate) fn adbc_execute_with_options(
     // (`RedshiftConnectionManager.execute`). That drops the transaction's earlier statements
     // without telling the user. Fusion fails the node instead. Decide whether to match v1, or
     // to retry the whole node.
-    let do_execute_result = if crate::connection::open_transaction().is_some() {
+    let transaction_open = engine
+        .sidecar_client()
+        .and_then(|client| client.session_transaction_open(ctx.node_id().map(String::as_str)))
+        .unwrap_or_else(|| crate::connection::open_transaction().is_some());
+    let do_execute_result = if transaction_open {
         do_execute(&mut *conn)
     } else {
         engine.query_retry_policy().execute(|| do_execute(conn))

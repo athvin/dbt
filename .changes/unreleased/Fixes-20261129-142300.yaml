@@ -1,0 +1,7 @@
+kind: Fixes
+body: DuckFleet keeps transaction state on each gateway session when dbt moves a node between blocking threads, so an introspective package model can compile and materialize in the same transaction.
+time: 2026-11-29T14:23:00.000000+00:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core
