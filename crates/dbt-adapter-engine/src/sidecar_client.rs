@@ -61,6 +61,15 @@ pub trait SidecarClient: Debug + Send + Sync {
     /// is a no-op; a routing sidecar (DuckFleet) overrides it to size a per-model pod.
     fn note_compute(&self, _node_id: Option<&str>, _state: Option<&State>) {}
 
+    /// Receive finalized node verdicts after execution, including when JSON artifact output is disabled.
+    fn report_run_results(
+        &self,
+        _invocation: &str,
+        _nodes: &[dbt_schemas::schemas::RunResultOutput],
+    ) -> AdapterResult<()> {
+        Ok(())
+    }
+
     /// Should be called when the adapter is dropped or the dbt run completes.
     fn shutdown(&self) -> AdapterResult<()>;
 

@@ -1911,106 +1911,109 @@ impl<'a> AllPhasesExecutor<'a> {
                 token,
             )
             .await;
-        let (run_task_args, run_task_results, jinja_env, adapter, compilation_cache_state) =
-            match run_tasks_result {
-                Ok(result) => result,
-                Err(run_error) => {
-                    // A cancelled run keeps the results it has. Any other failure reports every
-                    // selected node as an error below.
-                    let (err, has_results) = match run_error {
-                        RunTasksError::Cancelled(cancelled) => {
-                            self.write_run_results(
-                                &compilation,
-                                &cancelled.stats,
-                                &cancelled.adapter_responses,
-                                check_result_rows,
-                                &cancelled.resolved_state.nodes,
-                            );
-                            (CancelledError.into(), true)
-                        }
-                        RunTasksError::Failed(err) => (err, false),
-                    };
-                    // The manifest represents the parsed project state and is always valid after
-                    // load/resolve completes. Writing it unconditionally ensures downstream
-                    // systems (codex ingestion, job.run.completed webhooks) can process failed
-                    // runs regardless of failure mode — matching dbt-core behaviour.
-                    // Parse already writes it during load/resolve.
-                    if self.arg.write_json && self.arg.command != FsCommand::Parse {
-                        // Write run_results.json with error status for all selected nodes
-                        // so that `dbt retry` can pick them up after compilation failures.
-                        // Only write for real errors (no exit_status); normal phase-checkpoint
-                        // exits (list, format, lint, schedule, source freshness) carry an
-                        // exit_status and must not produce spurious "Compilation Error" results.
-                        if !has_results && err.exit_status().is_none() {
-                            let now = SystemTime::now();
-                            let error_stats = dbt_schemas::stats::Stats {
-                                stats: schedule
-                                    .selected_nodes
-                                    .iter()
-                                    .map(|uid| dbt_common::stats::Stat {
-                                        unique_id: uid.clone(),
-                                        num_rows: None,
-                                        rows_affected: None,
-                                        idle_time_ms: None,
-                                        start_time: now,
-                                        end_time: now,
-                                        status: dbt_common::stats::NodeStatus::Errored,
-                                        thread_id: "main".to_string(),
-                                        message: Some("Compilation Error".to_string()),
-                                        assertion: false,
-                                    })
-                                    .collect(),
-                                batch_results: Default::default(),
-                                compiled_code: Default::default(),
-                            };
-
-                            // Prepare artifact
-                            let project_state = compilation.dbt_state();
-                            let run_results_artifact = build_run_results_artifact(
-                                &error_stats,
-                                compilation.nodes(),
-                                // Adapter responses not available since we errored at compilation
-                                &HashMap::new(),
-                                self.arg.as_ref(),
-                                project_state.warn_error,
-                                &project_state.warn_error_options,
-                            );
-
-                            write_run_results_json_or_warn(
-                                &run_results_artifact,
-                                self.arg.as_ref(),
-                            );
-
-                            // Save artifact for callers
-                            self.captured_artifacts.run_results = Some(run_results_artifact);
-
-                            if self.arg.write_metadata {
-                                write_runtime_results_parquet(
-                                    &error_stats,
-                                    compilation.nodes(),
-                                    &HashMap::new(),
-                                    self.arg.as_ref(),
-                                );
-                            }
-                        }
-
-                        let dbt_manifest = compilation.take_dbt_manifest();
-                        if let Err(e) = write_artifact_to_file(
-                            ArtifactSerialization::Direct(&dbt_manifest),
-                            ArtifactType::Manifest,
-                            &self.arg.io.out_dir,
-                            DBT_MANIFEST_JSON,
-                            &self.arg.io.in_dir,
-                        ) {
-                            self.captured_artifacts.manifest = Some(dbt_manifest);
-                            return Err(e);
+        let (
+            run_task_args,
+            run_task_results,
+            jinja_env,
+            adapter,
+            compilation_cache_state,
+            result_adapter,
+        ) = match run_tasks_result {
+            Ok(result) => result,
+            Err(run_error) => {
+                // A cancelled run keeps the results it has. Any other failure reports every
+                // selected node as an error below.
+                let (err, has_results) = match run_error {
+                    RunTasksError::Cancelled(cancelled) => {
+                        self.write_run_results(
+                            &compilation,
+                            &cancelled.stats,
+                            &cancelled.adapter_responses,
+                            check_result_rows,
+                            &cancelled.resolved_state.nodes,
+                        );
+                        (CancelledError.into(), true)
+                    }
+                    RunTasksError::Failed(err) => (err, false),
+                };
+                // The manifest represents the parsed project state and is always valid after
+                // load/resolve completes. Writing it unconditionally ensures downstream
+                // systems (codex ingestion, job.run.completed webhooks) can process failed
+                // runs regardless of failure mode — matching dbt-core behaviour.
+                // Parse already writes it during load/resolve.
+                if self.arg.write_json && self.arg.command != FsCommand::Parse {
+                    // Write run_results.json with error status for all selected nodes
+                    // so that `dbt retry` can pick them up after compilation failures.
+                    // Only write for real errors (no exit_status); normal phase-checkpoint
+                    // exits (list, format, lint, schedule, source freshness) carry an
+                    // exit_status and must not produce spurious "Compilation Error" results.
+                    if !has_results && err.exit_status().is_none() {
+                        let now = SystemTime::now();
+                        let error_stats = dbt_schemas::stats::Stats {
+                            stats: schedule
+                                .selected_nodes
+                                .iter()
+                                .map(|uid| dbt_common::stats::Stat {
+                                    unique_id: uid.clone(),
+                                    num_rows: None,
+                                    rows_affected: None,
+                                    idle_time_ms: None,
+                                    start_time: now,
+                                    end_time: now,
+                                    status: dbt_common::stats::NodeStatus::Errored,
+                                    thread_id: "main".to_string(),
+                                    message: Some("Compilation Error".to_string()),
+                                    assertion: false,
+                                })
+                                .collect(),
+                            batch_results: Default::default(),
+                            compiled_code: Default::default(),
                         };
 
-                        self.captured_artifacts.manifest = Some(dbt_manifest);
+                        // Prepare artifact
+                        let project_state = compilation.dbt_state();
+                        let run_results_artifact = build_run_results_artifact(
+                            &error_stats,
+                            compilation.nodes(),
+                            // Adapter responses not available since we errored at compilation
+                            &HashMap::new(),
+                            self.arg.as_ref(),
+                            project_state.warn_error,
+                            &project_state.warn_error_options,
+                        );
+
+                        write_run_results_json_or_warn(&run_results_artifact, self.arg.as_ref());
+
+                        // Save artifact for callers
+                        self.captured_artifacts.run_results = Some(run_results_artifact);
+
+                        if self.arg.write_metadata {
+                            write_runtime_results_parquet(
+                                &error_stats,
+                                compilation.nodes(),
+                                &HashMap::new(),
+                                self.arg.as_ref(),
+                            );
+                        }
                     }
-                    return Err(err);
+
+                    let dbt_manifest = compilation.take_dbt_manifest();
+                    if let Err(e) = write_artifact_to_file(
+                        ArtifactSerialization::Direct(&dbt_manifest),
+                        ArtifactType::Manifest,
+                        &self.arg.io.out_dir,
+                        DBT_MANIFEST_JSON,
+                        &self.arg.io.in_dir,
+                    ) {
+                        self.captured_artifacts.manifest = Some(dbt_manifest);
+                        return Err(e);
+                    };
+
+                    self.captured_artifacts.manifest = Some(dbt_manifest);
                 }
-            };
+                return Err(err);
+            }
+        };
 
         // Tasks are done. Release their freed memory before the artifacts are built.
         crate::utils::release_free_heap_memory();
@@ -2024,6 +2027,18 @@ impl<'a> AllPhasesExecutor<'a> {
             check_result_rows,
             &resolved_state.nodes,
         );
+
+        if let Some(adapter) = result_adapter
+            && let Some(client) = adapter.engine().sidecar_client()
+            && let Some(artifact) = &self.captured_artifacts.run_results
+            && let Err(error) =
+                client.report_run_results(&artifact.metadata.invocation_id, &artifact.results)
+        {
+            emit_warn_log_message(
+                ErrorCode::Generic,
+                format!("DuckFleet could not record dbt node results: {error}"),
+            );
+        }
 
         if let Some(Ok(preview)) = &run_task_results.preview {
             self.captured_artifacts.preview = Some(preview.clone());

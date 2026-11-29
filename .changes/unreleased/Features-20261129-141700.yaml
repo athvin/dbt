@@ -1,0 +1,7 @@
+kind: Features
+body: DuckFleet records finalized dbt node verdicts and failure counts on the gateway that ran each node, including runs with JSON artifact output disabled.
+time: 2026-11-29T14:17:00.000000+00:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

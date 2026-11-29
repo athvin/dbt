@@ -52,6 +52,7 @@
 //! degrades toward persistent, never mis-sizes.
 
 mod groups;
+mod results;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -116,6 +117,8 @@ pub struct DuckFleetSidecarClient {
     /// Each physical session accepts one outstanding statement.
     sessions: Mutex<HashMap<SessionKey, DuckFleetSession>>,
     session_tags: JsonMap<String, JsonValue>,
+    // Only send verdicts for executions opened by this authenticated gateway client.
+    result_runs: Mutex<HashMap<(String, String), Option<String>>>,
     /// Resolved per-node `meta.platform` for the first open and any reconnect.
     pending_platform: Mutex<HashMap<String, JsonValue>>,
     groups: Mutex<HashMap<String, String>>,
@@ -180,6 +183,7 @@ impl DuckFleetSidecarClient {
             agent,
             sessions: Mutex::new(HashMap::new()),
             session_tags,
+            result_runs: Mutex::new(HashMap::new()),
             pending_platform: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
             invocation_id: Mutex::new(None),
@@ -214,15 +218,14 @@ impl DuckFleetSidecarClient {
     /// Open a gateway session with the given `compute` (empty object = persistent)
     /// and return its `session_id`, retrying transient placement/transport
     /// refusals until [`OPEN_RETRY_SECS`] elapses.
-    fn open_session(&self, connection_name: &str, platform: JsonValue) -> AdapterResult<String> {
-        // One session = one node execution, so a fresh model_run_id per open.
-        let model_run_id = (connection_name != "dbt").then(|| uuid::Uuid::new_v4().to_string());
-        let mut body = session_open_body(
-            connection_name,
-            platform.clone(),
-            &self.current_invocation_id(),
-            model_run_id.as_deref(),
-        );
+    fn open_session(
+        &self,
+        connection_name: &str,
+        platform: JsonValue,
+        invocation: &str,
+        run: Option<&str>,
+    ) -> AdapterResult<String> {
+        let mut body = session_open_body(connection_name, platform.clone(), invocation, run);
         merge_session_tags(&mut body, &self.session_tags);
         self.bind_group(&platform, &mut body)?;
         let started = Instant::now();
@@ -301,7 +304,9 @@ impl DuckFleetSidecarClient {
             ),
             SessionKey::Worker(_) | SessionKey::Catalog => ("dbt", json!({})),
         };
-        let session_id = self.open_session(name, platform)?;
+        let invocation = self.current_invocation_id();
+        let run = matches!(key, SessionKey::Node(_)).then(|| uuid::Uuid::new_v4().to_string());
+        let session_id = self.open_session(name, platform, &invocation, run.as_deref())?;
         let mut sessions = self.sessions.lock().unwrap();
         // Concurrent catalog readers can race to open their first session.
         // Retain the winner and close the unused session outside the map lock.
@@ -315,6 +320,10 @@ impl DuckFleetSidecarClient {
             id: session_id,
             execution: Arc::new(Mutex::new(())),
         };
+        // Only a session retained by this client can have executed this node's SQL.
+        if let Some(run) = &run {
+            self.remember_result_run(&invocation, name, run);
+        }
         sessions.insert(key.clone(), session.clone());
         Ok(session)
     }
@@ -499,6 +508,14 @@ impl SidecarClient for DuckFleetSidecarClient {
                 .unwrap()
                 .insert(key.to_string(), platform);
         }
+    }
+
+    fn report_run_results(
+        &self,
+        invocation: &str,
+        nodes: &[dbt_schemas::schemas::RunResultOutput],
+    ) -> AdapterResult<()> {
+        self.send_node_results(invocation, nodes)
     }
 
     fn shutdown(&self) -> AdapterResult<()> {
