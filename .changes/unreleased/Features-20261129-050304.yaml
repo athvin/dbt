@@ -1,0 +1,7 @@
+kind: Features
+body: Report the DuckFleet adapter release on HTTP requests so statement history can identify which dbt build ran them.
+time: 2026-11-29T05:03:04.362689-08:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

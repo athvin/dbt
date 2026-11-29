@@ -164,7 +164,10 @@ impl DuckFleetSidecarClient {
             .collect();
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
         let auth_header = format!("Bearer {}", token.into());
+        // Release builds carry the DuckFleet adapter tag (independent of dbt-core's version).
+        let version = option_env!("DUCKFLEET_ADAPTER_VERSION").unwrap_or("unknown");
         let agent: Agent = Agent::config_builder()
+            .user_agent(format!("dbt-duckfleet/{version}"))
             .tls_config(dbt_adbc::install::build_tls_config())
             // We read status codes ourselves to recover the gateway's JSON error body.
             .http_status_as_error(false)
