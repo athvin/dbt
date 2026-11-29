@@ -32,9 +32,9 @@ use crate::schemas::serde::{
 // Type aliases for clarity
 type YmlValue = dbt_yaml::Value;
 
-/// DuckFleet tags merge by key at each dbt config level. Resource settings keep
-/// their usual node-level replacement semantics.
-pub(crate) fn inherit_platform_tags(
+/// A child can set its resource minimums while inheriting the folder compute
+/// group. Tags inherit by key. Explicit child values take precedence.
+pub(crate) fn inherit_duckfleet_platform(
     adapter: AdapterType,
     child: &mut Option<IndexMap<String, YmlValue>>,
     parent: &Option<IndexMap<String, YmlValue>>,
@@ -43,12 +43,10 @@ pub(crate) fn inherit_platform_tags(
         AdapterType::DuckFleet => {}
         _ => return,
     }
-    let Some(parent_tags) = parent
+    let Some(parent_platform) = parent
         .as_ref()
         .and_then(|m| m.get("platform"))
         .and_then(YmlValue::as_mapping)
-        .and_then(|m| m.get("tags"))
-        .filter(|t| t.as_mapping().is_some())
     else {
         return;
     };
@@ -56,6 +54,17 @@ pub(crate) fn inherit_platform_tags(
         .as_mut()
         .and_then(|m| m.get_mut("platform"))
         .and_then(YmlValue::as_mapping_mut)
+    else {
+        return;
+    };
+    if !platform.contains_key("group")
+        && let Some(group) = parent_platform.get("group")
+    {
+        platform.insert(YmlValue::string("group".to_owned()), group.clone());
+    }
+    let Some(parent_tags) = parent_platform
+        .get("tags")
+        .filter(|v| v.as_mapping().is_some())
     else {
         return;
     };
@@ -1864,19 +1873,19 @@ mod tests {
 
     #[test]
     fn duckfleet_inherits_tags_per_key_without_changing_other_platform_settings() {
-        let parent=serde_json::from_value(serde_json::json!({"platform":{"pool":"parent","tags":{"team":"finance","tier":"prod"}}})).unwrap();
+        let parent=serde_json::from_value(serde_json::json!({"platform":{"pool":"parent","group":"checks","tags":{"team":"finance","tier":"prod"}}})).unwrap();
         let initial: Option<IndexMap<String, YmlValue>> = serde_json::from_value(
             serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk"}}}),
         )
         .unwrap();
         let mut child = initial.clone();
-        inherit_platform_tags(AdapterType::DuckFleet, &mut child, &parent);
+        inherit_duckfleet_platform(AdapterType::DuckFleet, &mut child, &parent);
         assert_eq!(
             serde_json::to_value(&child).unwrap(),
-            serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk","tier":"prod"}}})
+            serde_json::json!({"platform":{"group":"checks","cpu":2,"tags":{"team":"risk","tier":"prod"}}})
         );
         let mut other = initial.clone();
-        inherit_platform_tags(AdapterType::Snowflake, &mut other, &parent);
+        inherit_duckfleet_platform(AdapterType::Snowflake, &mut other, &parent);
         assert_eq!(other, initial);
     }
 

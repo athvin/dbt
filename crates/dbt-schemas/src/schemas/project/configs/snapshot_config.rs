@@ -1107,7 +1107,7 @@ impl ResolvableConfig<SnapshotConfig> for SnapshotConfig {
         parent: &SnapshotConfig,
         adapter: AdapterType,
     ) {
-        super::common::inherit_platform_tags(adapter, &mut self.meta, &parent.meta);
+        super::common::inherit_duckfleet_platform(adapter, &mut self.meta, &parent.meta);
         self.default_to(parent);
     }
 

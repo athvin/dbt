@@ -87,7 +87,7 @@ data_tests:
 
 During a dbt invocation, each member opens a fresh session on that pod.
 The gateway runs one member at a time and meters the physical pod once.
-A member can declare a minimum CPU, memory or disk requirement. The gateway
+A member inherits its folder's group when it declares a minimum CPU, memory or disk requirement. An explicit `group: null` opts that member out. The gateway
 rejects a minimum that exceeds the group's declared size before executing SQL.
 
 The adapter renews each live group lease every 20 seconds and releases it on

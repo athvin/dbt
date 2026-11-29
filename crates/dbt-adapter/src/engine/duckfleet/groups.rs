@@ -29,7 +29,7 @@ impl DuckFleetSidecarClient {
         platform: &JsonValue,
         body: &mut JsonValue,
     ) -> AdapterResult<()> {
-        let Some(group) = platform.get("group") else {
+        let Some(group) = platform.get("group").filter(|g| !g.is_null()) else {
             return Ok(());
         };
         let name = group.as_str().ok_or_else(|| {
