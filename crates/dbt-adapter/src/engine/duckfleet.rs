@@ -94,6 +94,7 @@ pub struct DuckFleetSidecarClient {
     /// session (always persistent; it never carries a compute size). Each session
     /// serializes execution because the gateway permits one outstanding statement.
     sessions: Mutex<HashMap<String, DuckFleetSession>>,
+    session_tags: JsonMap<String, JsonValue>,
     /// Resolved per-node `meta.platform` for the first open and any reconnect.
     pending_platform: Mutex<HashMap<String, JsonValue>>,
     groups: Mutex<HashMap<String, String>>,
@@ -120,6 +121,26 @@ impl std::fmt::Debug for DuckFleetSidecarClient {
 impl DuckFleetSidecarClient {
     /// Build the client from an `endpoint` + bearer `token`.
     pub fn new(endpoint: impl Into<String>, token: impl Into<String>) -> Arc<Self> {
+        Self::with_session_tags(endpoint, token, None)
+    }
+
+    /// The typed profile validates tag names and values as strings.
+    pub fn with_session_tags(
+        endpoint: impl Into<String>,
+        token: impl Into<String>,
+        tags: Option<&dbt_yaml::Value>,
+    ) -> Arc<Self> {
+        let session_tags = tags
+            .and_then(dbt_yaml::Value::as_mapping)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.as_str()?.to_owned(),
+                    JsonValue::String(value.as_str()?.to_owned()),
+                ))
+            })
+            .collect();
         let endpoint = endpoint.into().trim_end_matches('/').to_string();
         let auth_header = format!("Bearer {}", token.into());
         let agent: Agent = Agent::config_builder()
@@ -134,6 +155,7 @@ impl DuckFleetSidecarClient {
             auth_header,
             agent,
             sessions: Mutex::new(HashMap::new()),
+            session_tags,
             pending_platform: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
             invocation_id: Mutex::new(None),
@@ -177,6 +199,7 @@ impl DuckFleetSidecarClient {
             &self.current_invocation_id(),
             model_run_id.as_deref(),
         );
+        merge_session_tags(&mut body, &self.session_tags);
         self.bind_group(&platform, &mut body)?;
         let started = Instant::now();
         loop {
@@ -783,6 +806,24 @@ fn session_open_body(
     body
 }
 
+fn merge_session_tags(body: &mut JsonValue, defaults: &JsonMap<String, JsonValue>) {
+    if defaults.is_empty() {
+        return;
+    }
+    let tags = body
+        .as_object_mut()
+        .expect("session_open_body always returns an object")
+        .entry("tags")
+        .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+    if let Some(node_tags) = tags.as_object_mut() {
+        for (key, value) in defaults {
+            node_tags
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+}
+
 fn invocation_id_from_state(state: Option<&State>) -> Option<String> {
     state?
         .lookup("invocation_id", &[])
@@ -979,6 +1020,20 @@ mod tests {
             id: id.to_string(),
             execution: Arc::new(Mutex::new(())),
         }
+    }
+
+    #[test]
+    fn session_tags_apply_to_catalog_queries_and_yield_to_node_overrides() {
+        let defaults = json!({"team":"demo","region":"west"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let mut metadata = session_open_body("dbt", json!({}), "inv", None);
+        merge_session_tags(&mut metadata, &defaults);
+        assert_eq!(metadata["tags"], JsonValue::Object(defaults.clone()));
+        let mut node = session_open_body("m", json!({"tags":{"team":"risk"}}), "inv", Some("run"));
+        merge_session_tags(&mut node, &defaults);
+        assert_eq!(node["tags"], json!({"team":"risk","region":"west"}));
     }
 
     #[test]

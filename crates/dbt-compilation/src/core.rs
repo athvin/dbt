@@ -816,8 +816,11 @@ impl DbtLoadedProject {
                     )
                 })?
                 .to_string();
-            let client: Arc<dyn SidecarClient> =
-                DuckFleetSidecarClient::new(endpoint, bearer_token);
+            let client: Arc<dyn SidecarClient> = DuckFleetSidecarClient::with_session_tags(
+                endpoint,
+                bearer_token,
+                profile.get("session_tags"),
+            );
             let sidecar_engine = SidecarEngine::new(
                 adapter_type,
                 Backend::DuckDBExtended,
