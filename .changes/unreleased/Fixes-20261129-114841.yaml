@@ -1,0 +1,7 @@
+kind: Fixes
+body: DuckFleet now isolates concurrent schema creation so dbt can store failing test rows when a build uses multiple threads.
+time: 2026-11-29T11:48:41.901674+00:00
+custom:
+    author: athvin
+    issue: "https://github.com/athvin/duck-fleet/issues/253"
+    project: dbt-core
