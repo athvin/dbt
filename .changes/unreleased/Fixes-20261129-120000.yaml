@@ -1,0 +1,7 @@
+kind: Fixes
+body: DuckFleet unit tests run. Schema inference and the unit materialization read the query's result schema instead of a temporary table, which failed with "expect schema as string" and skipped the tested model.
+time: 2026-11-29T12:00:00.000000+00:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core
