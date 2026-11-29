@@ -556,8 +556,13 @@ impl AdapterImpl {
     }
 
     /// Whether a node left a transaction open on this thread's connection.
-    pub(crate) fn has_open_transaction(&self) -> bool {
-        self.manages_transactions() && open_transaction().is_some()
+    pub(crate) fn has_open_transaction(&self, node_id: Option<&str>) -> bool {
+        self.manages_transactions()
+            && self
+                .engine()
+                .sidecar_client()
+                .and_then(|client| client.session_transaction_open(node_id))
+                .unwrap_or_else(|| open_transaction().is_some())
     }
 
     /// Rolls back the transaction a node left open. dbt-adapters does this when it releases the
@@ -922,7 +927,12 @@ impl AdapterImpl {
         let mut transaction_open = false;
         let manages_transactions = self.manages_transactions();
         let node_id = state.and_then(node_id_from_state);
-        if manages_transactions && let Some(owner) = open_transaction() {
+        let session_transaction = engine
+            .sidecar_client()
+            .and_then(|c| c.session_transaction_open(ctx.node_id().map(String::as_str)));
+        if let Some(open) = session_transaction {
+            transaction_open = open;
+        } else if manages_transactions && let Some(owner) = open_transaction() {
             if owner.is_some() && node_id.is_some() && owner != node_id {
                 // shortcut: a node that never called `adapter.commit()` is rolled back when the
                 // next node reaches this connection, not when it finishes; revisit if that
@@ -966,7 +976,9 @@ impl AdapterImpl {
                     token.clone(),
                 )?;
                 transaction_open = true;
-                set_open_transaction(node_id.clone());
+                if session_transaction.is_none() {
+                    set_open_transaction(node_id.clone());
+                }
             }
             match execute_query_with_retry(
                 engine.clone(),
@@ -983,13 +995,13 @@ impl AdapterImpl {
                     match transaction_boundary(sql) {
                         Some(TransactionBoundary::Begin) => {
                             transaction_open = true;
-                            if manages_transactions {
+                            if manages_transactions && session_transaction.is_none() {
                                 set_open_transaction(node_id.clone());
                             }
                         }
                         Some(TransactionBoundary::End) => {
                             transaction_open = false;
-                            if manages_transactions {
+                            if manages_transactions && session_transaction.is_none() {
                                 clear_open_transaction();
                             }
                         }
@@ -1018,7 +1030,9 @@ impl AdapterImpl {
                             )
                             .is_ok()
                         {
-                            clear_open_transaction();
+                            if session_transaction.is_none() {
+                                clear_open_transaction();
+                            }
                             return Err(with_create_or_alter_hint(adapter_type, sql, err));
                         }
                         // Any other failure (a cancelled or abandoned request, a lost
@@ -4146,7 +4160,10 @@ impl AdapterImpl {
                     ))
                 }
             }
-            Impl(adapter_type @ (Postgres | DuckDB | LakeCompute | MotherDuck | DuckFleet), engine) => {
+            Impl(
+                adapter_type @ (Postgres | DuckDB | LakeCompute | MotherDuck | DuckFleet),
+                engine,
+            ) => {
                 if let Some(configured_database) = engine.get_configured_database_name() {
                     if database == configured_database {
                         Ok(Value::from(()))
@@ -4264,7 +4281,8 @@ impl AdapterImpl {
             }
             adapter_type @ (Postgres | Snowflake | Databricks | Redshift | Salesforce | Spark
             | DuckDB | LakeCompute | Fabric | ClickHouse | Exasol | Starburst
-            | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck | DuckFleet) => {
+            | Athena | Trino | Datafusion | Dremio | Oracle | MotherDuck
+            | DuckFleet) => {
                 unimplemented!(
                     "is_replaceable is only available with BigQuery adapter, not {}",
                     adapter_type
@@ -5797,7 +5815,7 @@ enum AdapterImplInner {
     Mock(MockState),
 }
 
-enum TransactionBoundary {
+pub(crate) enum TransactionBoundary {
     Begin,
     End,
 }
@@ -5810,7 +5828,7 @@ fn is_server_error(err: &AdapterError) -> bool {
     err.kind() == AdapterErrorKind::Driver && err.sqlstate() != "00000"
 }
 
-fn transaction_boundary(sql: &str) -> Option<TransactionBoundary> {
+pub(crate) fn transaction_boundary(sql: &str) -> Option<TransactionBoundary> {
     let sql = sql.trim().trim_end_matches(';').trim().to_ascii_lowercase();
     let mut words = sql.split_whitespace();
     match (words.next()?, words.next()) {
@@ -5897,7 +5915,7 @@ impl AdapterImpl {
         state: &State,
         token: CancellationToken,
     ) -> AdapterResult<()> {
-        if !self.manages_transactions() || open_transaction().is_none() {
+        if !self.has_open_transaction(node_id_from_state(state).as_deref()) {
             return Ok(());
         }
         let mut conn = self.borrow_tlocal_connection(Some(state), node_id_from_state(state))?;

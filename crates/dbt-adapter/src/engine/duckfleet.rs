@@ -84,7 +84,8 @@ const AGENT_TIMEOUT_SECS: u64 = 600;
 #[derive(Clone)]
 struct DuckFleetSession {
     id: String,
-    execution: Arc<Mutex<()>>,
+    // Held across execution. The flag follows the actual gateway session.
+    execution: Arc<Mutex<bool>>,
 }
 
 /// dbt executes anonymous schema-creation transactions concurrently on distinct
@@ -313,15 +314,19 @@ impl DuckFleetSidecarClient {
         }
         let session = DuckFleetSession {
             id: session_id,
-            execution: Arc::new(Mutex::new(())),
+            execution: Arc::new(Mutex::new(false)),
         };
         sessions.insert(key.clone(), session.clone());
         Ok(session)
     }
 
-    fn with_session<T>(&self, session: &DuckFleetSession, operation: impl FnOnce(&str) -> T) -> T {
-        let _execution = session.execution.lock().unwrap();
-        operation(&session.id)
+    fn with_session<T>(
+        &self,
+        session: &DuckFleetSession,
+        operation: impl FnOnce(&str, &mut bool) -> T,
+    ) -> T {
+        let mut transaction_open = session.execution.lock().unwrap();
+        operation(&session.id, &mut transaction_open)
     }
 
     fn run_session(
@@ -330,7 +335,16 @@ impl DuckFleetSidecarClient {
         sql: &str,
         fetch: bool,
     ) -> AdapterResult<Option<RecordBatch>> {
-        self.with_session(session, |session_id| self.run_query(session_id, sql, fetch))
+        self.with_session(session, |session_id, transaction_open| {
+            let result = self.run_query(session_id, sql, fetch)?;
+            if let Some(boundary) = crate::adapter::adapter_impl::transaction_boundary(sql) {
+                *transaction_open = matches!(
+                    boundary,
+                    crate::adapter::adapter_impl::TransactionBoundary::Begin
+                );
+            }
+            Ok(result)
+        })
     }
 
     /// Run one statement on `session_id`. `fetch = false` still executes the
@@ -499,6 +513,12 @@ impl SidecarClient for DuckFleetSidecarClient {
                 .unwrap()
                 .insert(key.to_string(), platform);
         }
+    }
+
+    fn session_transaction_open(&self, node_id: Option<&str>) -> Option<bool> {
+        let key = SessionKey::for_connection(node_id.map(str::to_owned));
+        let session = self.sessions.lock().unwrap().get(&key).cloned();
+        Some(session.is_some_and(|s| *s.execution.lock().unwrap()))
     }
 
     fn shutdown(&self) -> AdapterResult<()> {
@@ -1052,8 +1072,43 @@ mod tests {
     fn session(id: &str) -> DuckFleetSession {
         DuckFleetSession {
             id: id.to_string(),
-            execution: Arc::new(Mutex::new(())),
+            execution: Arc::new(Mutex::new(false)),
         }
+    }
+
+    #[test]
+    fn named_transaction_state_follows_the_session_across_blocking_threads() {
+        let client = DuckFleetSidecarClient::new("http://localhost", "fixture");
+        let calendar = session("calendar-session");
+        client
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(SessionKey::Node("calendar".into()), calendar.clone());
+        client
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(SessionKey::Node("orders".into()), session("orders-session"));
+        client.with_session(&calendar, |_, open| *open = true);
+        let other = Arc::clone(&client);
+        thread::spawn(move || {
+            assert_eq!(other.session_transaction_open(Some("calendar")), Some(true));
+            assert_eq!(other.session_transaction_open(Some("orders")), Some(false));
+            assert_eq!(other.session_transaction_open(None), Some(false));
+        })
+        .join()
+        .unwrap();
+        client
+            .sessions
+            .lock()
+            .unwrap()
+            .remove(&SessionKey::Node("calendar".into()));
+        assert_eq!(
+            client.session_transaction_open(Some("calendar")),
+            Some(false)
+        );
+        client.sessions.lock().unwrap().clear();
     }
 
     #[test]
@@ -1143,7 +1198,7 @@ mod tests {
             for _ in 0..2 {
                 scope.spawn(|| {
                     start.wait();
-                    client.with_session(&session, |_| {
+                    client.with_session(&session, |_, _| {
                         let current = active.fetch_add(1, Ordering::Relaxed) + 1;
                         maximum.fetch_max(current, Ordering::Relaxed);
                         thread::sleep(Duration::from_millis(25));
@@ -1166,7 +1221,7 @@ mod tests {
             for session in &sessions {
                 scope.spawn(|| {
                     start.wait();
-                    client.with_session(session, |_| {
+                    client.with_session(session, |_, _| {
                         let current = active.fetch_add(1, Ordering::Relaxed) + 1;
                         maximum.fetch_max(current, Ordering::Relaxed);
                         thread::sleep(Duration::from_millis(25));

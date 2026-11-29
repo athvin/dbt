@@ -243,8 +243,7 @@ impl Adapter {
         // transaction state from this Jinja hook. DuckDB autocommits each statement; macros that
         // need statement isolation use `auto_begin=False`.
         if let Typed { adapter, .. } = &self.inner
-            && adapter.manages_transactions()
-            && crate::connection::open_transaction().is_some()
+            && adapter.has_open_transaction(node_id_from_state(state).as_deref())
         {
             self.exec_stmt(state, "commit", false)?;
         }
@@ -3794,7 +3793,7 @@ impl Adapter {
         }
 
         match &self.inner {
-            Typed { adapter, .. } if adapter.has_open_transaction() => {
+            Typed { adapter, .. } if adapter.has_open_transaction(Some(node_id)) => {
                 let mut conn = adapter.borrow_tlocal_connection(None, Some(node_id.to_string()))?;
                 adapter.rollback_open_transaction(
                     &mut conn,
