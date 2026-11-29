@@ -29,6 +29,28 @@ git fetch https://github.com/dbt-labs/dbt.git main:refs/remotes/upstream/main
 git diff --stat "$(git merge-base duckfleet-adapter upstream/main)" duckfleet-adapter
 ```
 
+## Select a persistent pool for a model
+
+Use the pool name configured by your operator. The model and its hooks share a
+gateway session pinned to that pool.
+
+```yaml
+models:
+  my_project:
+    marts:
+      +meta:
+        platform:
+          pool: finance-west
+          memory: 4Gi
+```
+
+On a named pool, optional CPU, memory and disk settings are minimum requirements.
+With only resource settings, the gateway provisions an isolated pod. Omitting
+all four settings selects the default persistent pool. An unknown or undersized
+pool returns an invalid request, an unauthorized pool returns a policy refusal,
+and a known pool without eligible workers returns a temporary placement failure.
+The adapter retries temporary placement failures on the selected pool.
+
 ## Keeping up with upstream
 
 **How often.** Sync on every upstream v2 release, and at least weekly. The

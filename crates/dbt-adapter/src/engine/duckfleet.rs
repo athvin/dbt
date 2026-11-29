@@ -3,8 +3,8 @@
 //! DuckFleet is a DuckDB-flavored adapter whose statements do NOT run against a
 //! local ADBC driver; they are routed over HTTP to a remote DuckFleet gateway,
 //! which pins each session to a DuckDB worker sharing one DuckLake. A model's
-//! `meta.platform` (`cpu`/`memory`/`disk`) sizes a dedicated pod; a model that
-//! names none runs on the operator's default persistent DuckDB.
+//! `meta.platform.pool` selects an existing persistent pool. Resource fields
+//! (`cpu`/`memory`/`disk`) size an isolated pod when the pool is omitted.
 //!
 //! This module provides [`DuckFleetSidecarClient`], a blocking HTTP client that
 //! implements [`SidecarClient`]. `AdapterType::DuckFleet` is wired (in
@@ -754,11 +754,6 @@ impl Drop for DuckFleetConnection {
     }
 }
 
-/// Reads a model's `config.meta.platform` (`cpu`/`memory`/`disk`) out of the
-/// Jinja `State` and builds the gateway `compute` object. Any of the three keys
-/// present → an isolated pod of that size; none present → `{}` → the persistent
-/// tier. This mirrors the server's own presence rule exactly; non-resource keys
-/// under `platform` (e.g. `tags`) are dropped, as the Python adapter did.
 /// The `POST /v1/sessions` body. The gateway records `context` on every
 /// statement of the session in `query_history`: `dbt.node_id` becomes
 /// `model_id`, `dbt.invocation_id` groups one `dbt build`, and the top-level
@@ -803,8 +798,12 @@ fn compute_from_state(state: Option<&State>) -> JsonValue {
     let Ok(platform_json) = serde_json::to_value(&platform) else {
         return json!({});
     };
+    compute_from_platform(&platform_json)
+}
+
+fn compute_from_platform(platform_json: &JsonValue) -> JsonValue {
     let mut compute = JsonMap::new();
-    for key in ["cpu", "memory", "disk"] {
+    for key in ["pool", "cpu", "memory", "disk"] {
         if let Some(value) = platform_json.get(key)
             && !value.is_null()
         {
@@ -867,8 +866,7 @@ impl GatewayFailure {
         matches!(
             self.kind.as_deref(),
             Some("draining") | Some("starting") | Some("capacity")
-        )
-            || matches!(self.status, 502..=504)
+        ) || matches!(self.status, 502..=504)
     }
 
     fn into_adapter_error(self) -> AdapterError {
@@ -986,6 +984,21 @@ mod tests {
         assert_eq!(body["compute"]["cpu"], 2);
         let metadata = session_open_body("dbt", json!({}), "inv-1", None);
         assert!(metadata["context"].get("model_run_id").is_none());
+    }
+
+    #[test]
+    fn compute_keeps_explicit_pool_names_and_resource_minima() {
+        let pool = json!({"pool":"finance-west", "cpu":2, "memory":"4Gi"});
+        assert_eq!(compute_from_platform(&pool), pool);
+        assert_eq!(
+            compute_from_platform(&json!({"pool":"nightly"})),
+            json!({"pool":"nightly"})
+        );
+        assert_eq!(
+            compute_from_platform(&json!({"cpu":1,"tags":{"team":"a"}})),
+            json!({"cpu":1})
+        );
+        assert_eq!(compute_from_platform(&json!({"pool":null})), json!({}));
     }
 
     #[test]
