@@ -1291,6 +1291,9 @@ pub struct DuckFleetDbConfig {
     /// so `dbt debug` never prints it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Session-wide attribution defaults, including metadata and catalog discovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_tags: Option<BTreeMap<String, String>>,
     /// The shared DuckLake catalog; always `lake`, defaulted at profile setup.
     /// DuckDB itself is configured on the gateway, never in this profile.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,0 +1,7 @@
+kind: Features
+body: DuckFleet profile session_tags label catalog discovery and provide defaults for node sessions.
+time: 2026-11-29T01:09:55.1894-08:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

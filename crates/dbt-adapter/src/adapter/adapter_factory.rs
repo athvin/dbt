@@ -120,7 +120,11 @@ impl DefaultAdapterFactory {
                 .get_string("token")
                 .map(|value| value.into_owned())
                 .unwrap_or_default();
-            let client = DuckFleetSidecarClient::new(endpoint, token);
+            let client = DuckFleetSidecarClient::with_session_tags(
+                endpoint,
+                token,
+                adapter_config.get("session_tags"),
+            );
             let type_ops = type_ops_factory.create(adapter_type);
             let engine = SidecarEngine::new(
                 AdapterType::DuckFleet,
