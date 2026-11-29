@@ -124,7 +124,8 @@ impl TaskExecutionDriver for DbtTaskExecutionDriver {
             .await
             .map_err(RunTasksError::into_fs_error)?;
 
-        let (run_task_args, run_task_results, _jinja_env, _adapter, cache_state) = result;
+        let (run_task_args, run_task_results, _jinja_env, _adapter, cache_state, _result_adapter) =
+            result;
 
         let cache: Arc<dyn CompilationCache> = cache_state;
 

@@ -914,6 +914,7 @@ pub type DbtRunTasksResult = (
     Arc<JinjaEnv>,
     Arc<Adapter>,
     Arc<DbtProjectCompilationCacheState>,
+    Option<Arc<Adapter>>,
 );
 
 /// What run_results.json needs from a run that Ctrl+C or `--fail-fast` stopped.
@@ -2716,7 +2717,8 @@ impl DbtProjectCompilation {
         // DuckFleet builds its gateway client inside the adapter factory, including
         // for ordinary runs without an explicit sidecar execution mode. A healthy
         // invocation can release its pod as soon as the last task finishes.
-        if let Some(adapter) = adapter_store.get_built(AdapterType::DuckFleet)
+        let result_adapter = adapter_store.get_built(AdapterType::DuckFleet);
+        if let Some(adapter) = &result_adapter
             && let Some(client) = adapter.engine().sidecar_client()
         {
             let _ = client.shutdown();
@@ -2745,6 +2747,7 @@ impl DbtProjectCompilation {
             jinja_env,
             adapter,
             Arc::new(cache_state),
+            result_adapter,
         ))
     }
 }

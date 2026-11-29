@@ -61,6 +61,15 @@ pub trait SidecarClient: Debug + Send + Sync {
     /// is a no-op; a routing sidecar (DuckFleet) overrides it to size a per-model pod.
     fn note_compute(&self, _node_id: Option<&str>, _state: Option<&State>) {}
 
+    /// Receive finalized node verdicts after execution, including when JSON artifact output is disabled.
+    fn report_run_results(
+        &self,
+        _invocation: &str,
+        _nodes: &[dbt_schemas::schemas::RunResultOutput],
+    ) -> AdapterResult<()> {
+        Ok(())
+    }
+
     /// A routing sidecar can identify a transaction by its physical session even
     /// when a node's compilation and execution are scheduled on different threads.
     fn session_transaction_open(&self, _node_id: Option<&str>) -> Option<bool> {
