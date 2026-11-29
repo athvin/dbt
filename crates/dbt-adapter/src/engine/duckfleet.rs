@@ -189,13 +189,12 @@ impl DuckFleetSidecarClient {
     fn open_session(&self, connection_name: &str, platform: JsonValue) -> AdapterResult<String> {
         // One session = one node execution, so a fresh model_run_id per open.
         let model_run_id = (connection_name != "dbt").then(|| uuid::Uuid::new_v4().to_string());
-        let body = session_open_body(
+        let mut body = session_open_body(
             connection_name,
             platform,
             &self.current_invocation_id(),
             model_run_id.as_deref(),
         );
-        let mut body = body;
         merge_session_tags(&mut body, &self.session_tags);
         let started = Instant::now();
         loop {
