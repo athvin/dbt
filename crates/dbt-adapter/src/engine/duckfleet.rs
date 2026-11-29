@@ -11,6 +11,10 @@
 //! `dbt-compilation`) to a [`crate::engine::SidecarEngine`] holding this client,
 //! so the engine's `execute`/introspection calls become gateway calls.
 //!
+//! Anonymous dbt work, including model and audit schema creation, opens a
+//! separate persistent connection on each blocking worker. Catalog reads use
+//! their own session. Both appear as `dbt` in the gateway history.
+//!
 //! ## Session-lifecycle design (approach "a": session-per-node registry)
 //!
 //! We considered two ways to keep per-model compute correct while keeping a
@@ -83,6 +87,24 @@ struct DuckFleetSession {
     execution: Arc<Mutex<()>>,
 }
 
+/// dbt executes anonymous schema-creation transactions concurrently on distinct
+/// blocking workers. Each worker needs its own SQL session across BEGIN/COMMIT.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum SessionKey {
+    Node(String),
+    Worker(std::thread::ThreadId),
+    Catalog,
+}
+
+impl SessionKey {
+    fn for_connection(node: Option<String>) -> Self {
+        match node.filter(|name| !name.is_empty()) {
+            Some(name) => Self::Node(name),
+            None => Self::Worker(std::thread::current().id()),
+        }
+    }
+}
+
 /// A blocking HTTP client that routes dbt execution to a DuckFleet gateway.
 pub struct DuckFleetSidecarClient {
     /// Base URL of the gateway, trailing slash trimmed (e.g. `http://duckfleet:8080`).
@@ -90,10 +112,9 @@ pub struct DuckFleetSidecarClient {
     /// Bearer credential; never logged or surfaced by `dbt debug`.
     auth_header: String,
     agent: Agent,
-    /// node_id -> open gateway session. `""` is the metadata/introspection
-    /// session (always persistent; it never carries a compute size). Each session
-    /// serializes execution because the gateway permits one outstanding statement.
-    sessions: Mutex<HashMap<String, DuckFleetSession>>,
+    /// A dbt node, an anonymous worker connection, or the catalog reader.
+    /// Each physical session accepts one outstanding statement.
+    sessions: Mutex<HashMap<SessionKey, DuckFleetSession>>,
     session_tags: JsonMap<String, JsonValue>,
     /// Resolved per-node `meta.platform` for the first open and any reconnect.
     pending_platform: Mutex<HashMap<String, JsonValue>>,
@@ -261,22 +282,26 @@ impl DuckFleetSidecarClient {
 
     /// Get the open session for `key`, opening one (sized from any pending
     /// compute, else persistent) if absent.
-    fn session_for(&self, key: &str) -> AdapterResult<DuckFleetSession> {
+    fn session_for(&self, key: &SessionKey) -> AdapterResult<DuckFleetSession> {
         if let Some(session) = self.sessions.lock().unwrap().get(key) {
             return Ok(session.clone());
         }
-        let platform = self
-            .pending_platform
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let name = if key.is_empty() { "dbt" } else { key };
+        let (name, platform) = match key {
+            SessionKey::Node(name) => (
+                name.as_str(),
+                self.pending_platform
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            ),
+            SessionKey::Worker(_) | SessionKey::Catalog => ("dbt", json!({})),
+        };
         let session_id = self.open_session(name, platform)?;
         let mut sessions = self.sessions.lock().unwrap();
-        // A concurrent opener for the same key is not expected (one model = one
-        // thread), but if it happened, keep the first and close ours.
+        // Concurrent catalog readers can race to open their first session.
+        // Retain the winner and close the unused session outside the map lock.
         if let Some(existing) = sessions.get(key) {
             let existing = existing.clone();
             drop(sessions);
@@ -287,7 +312,7 @@ impl DuckFleetSidecarClient {
             id: session_id,
             execution: Arc::new(Mutex::new(())),
         };
-        sessions.insert(key.to_string(), session.clone());
+        sessions.insert(key.clone(), session.clone());
         Ok(session)
     }
 
@@ -365,7 +390,7 @@ impl DuckFleetSidecarClient {
 
     /// Run a statement on the persistent metadata session (used by introspection).
     fn run_metadata(&self, sql: &str) -> AdapterResult<RecordBatch> {
-        let session = self.session_for("")?;
+        let session = self.session_for(&SessionKey::Catalog)?;
         match self.run_session(&session, sql, true) {
             Ok(Some(batch)) => Ok(batch),
             Ok(None) => Err(AdapterError::new(
@@ -375,7 +400,7 @@ impl DuckFleetSidecarClient {
             Err(err) => {
                 // A dead session (gateway restart / idle expiry) should not stick.
                 if err.sqlstate().starts_with("08") {
-                    self.sessions.lock().unwrap().remove("");
+                    self.sessions.lock().unwrap().remove(&SessionKey::Catalog);
                 }
                 Err(err)
             }
@@ -383,18 +408,16 @@ impl DuckFleetSidecarClient {
     }
 
     /// Route `COMMIT`/`ROLLBACK` (or a cancel/close) for a node's session, if open.
-    fn control(&self, node_id: &Option<String>, statement: &str) -> AdapterResult<()> {
-        let key = node_id.clone().unwrap_or_default();
-        let session = { self.sessions.lock().unwrap().get(&key).cloned() };
+    fn control(&self, key: &SessionKey, statement: &str) -> AdapterResult<()> {
+        let session = { self.sessions.lock().unwrap().get(key).cloned() };
         if let Some(session) = session {
             self.run_session(&session, statement, false)?;
         }
         Ok(())
     }
 
-    fn cancel_node(&self, node_id: &Option<String>) {
-        let key = node_id.clone().unwrap_or_default();
-        let session_id = { self.sessions.lock().unwrap().get(&key).cloned() };
+    fn cancel_node(&self, key: &SessionKey) {
+        let session_id = { self.sessions.lock().unwrap().get(key).cloned() };
         if let Some(session) = session_id {
             let _ = self
                 .agent
@@ -405,9 +428,8 @@ impl DuckFleetSidecarClient {
     }
 
     /// Close a node's gateway session (freeing its worker/isolated pod), if open.
-    fn close_node(&self, node_id: &Option<String>) {
-        let key = node_id.clone().unwrap_or_default();
-        let session = { self.sessions.lock().unwrap().remove(&key) };
+    fn close_node(&self, key: &SessionKey) {
+        let session = { self.sessions.lock().unwrap().remove(key) };
         if let Some(session) = session {
             let _execution = session.execution.lock().unwrap();
             self.close_session_id(&session.id);
@@ -423,7 +445,7 @@ impl SidecarClient for DuckFleetSidecarClient {
         fetch: bool,
     ) -> AdapterResult<Option<RecordBatch>> {
         self.learn_invocation_id(ctx.run_id().map(String::as_str));
-        let key = ctx.node_id().cloned().unwrap_or_default();
+        let key = SessionKey::for_connection(ctx.node_id().cloned());
         let session = self.session_for(&key)?;
         match self.run_session(&session, sql, fetch) {
             Ok(result) => Ok(result),
@@ -449,7 +471,10 @@ impl SidecarClient for DuckFleetSidecarClient {
                 "DuckFleet client was dropped before a connection could be made",
             )
         })?;
-        Ok(Box::new(DuckFleetConnection { client, node_id }))
+        Ok(Box::new(DuckFleetConnection {
+            client,
+            key: SessionKey::for_connection(node_id),
+        }))
     }
 
     fn note_compute(&self, node_id: Option<&str>, state: Option<&State>) {
@@ -457,7 +482,12 @@ impl SidecarClient for DuckFleetSidecarClient {
         let Some(key) = node_id.filter(|s| !s.is_empty()) else {
             return;
         };
-        if self.sessions.lock().unwrap().contains_key(key) {
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&SessionKey::Node(key.to_owned()))
+        {
             return;
         }
         if let Some(platform) = platform_from_state(state) {
@@ -559,13 +589,13 @@ impl SidecarClient for DuckFleetSidecarClient {
 /// the next node or the connection is dropped.
 struct DuckFleetConnection {
     client: Arc<DuckFleetSidecarClient>,
-    node_id: Option<String>,
+    key: SessionKey,
 }
 
 impl std::fmt::Debug for DuckFleetConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DuckFleetConnection")
-            .field("node_id", &self.node_id)
+            .field("session_key", &self.key)
             .finish()
     }
 }
@@ -577,34 +607,35 @@ impl Connection for DuckFleetConnection {
         // ad-hoc queries) run on the same gateway session as the node's work.
         Ok(Box::new(DuckFleetStatement {
             client: Arc::clone(&self.client),
-            key: self.node_id.clone().unwrap_or_default(),
+            key: self.key.clone(),
             sql: None,
         }))
     }
 
     fn update_node_id(&mut self, node_id: Option<String>) {
-        if node_id != self.node_id {
+        let key = SessionKey::for_connection(node_id);
+        if key != self.key {
             // The thread's cached connection is being reused for a different node;
             // close the previous node's session so its worker/isolated pod is freed.
-            self.client.close_node(&self.node_id);
-            self.node_id = node_id;
+            self.client.close_node(&self.key);
+            self.key = key;
         }
     }
 
     fn cancel(&mut self) -> adbc_core::error::Result<()> {
-        self.client.cancel_node(&self.node_id);
+        self.client.cancel_node(&self.key);
         Ok(())
     }
 
     fn commit(&mut self) -> adbc_core::error::Result<()> {
         self.client
-            .control(&self.node_id, "COMMIT")
+            .control(&self.key, "COMMIT")
             .map_err(adapter_to_adbc)
     }
 
     fn rollback(&mut self) -> adbc_core::error::Result<()> {
         self.client
-            .control(&self.node_id, "ROLLBACK")
+            .control(&self.key, "ROLLBACK")
             .map_err(adapter_to_adbc)
     }
 
@@ -661,7 +692,7 @@ fn not_supported(what: &str) -> adbc_core::error::Error {
 /// path, not this).
 struct DuckFleetStatement {
     client: Arc<DuckFleetSidecarClient>,
-    key: String,
+    key: SessionKey,
     sql: Option<String>,
 }
 
@@ -741,7 +772,7 @@ impl Statement for DuckFleetStatement {
     }
 
     fn cancel(&mut self) -> adbc_core::error::Result<()> {
-        self.client.cancel_node(&Some(self.key.clone()));
+        self.client.cancel_node(&self.key);
         Ok(())
     }
 
@@ -778,7 +809,7 @@ impl Drop for DuckFleetConnection {
     fn drop(&mut self) {
         // Closing the connection closes its gateway session, which rolls back any
         // uncommitted work — matching the gateway's own close semantics.
-        self.client.close_node(&self.node_id);
+        self.client.close_node(&self.key);
     }
 }
 
@@ -1080,6 +1111,22 @@ mod tests {
         client.learn_invocation_id(Some("dbt-inv"));
         client.learn_invocation_id(Some("other"));
         assert_eq!(client.current_invocation_id(), "dbt-inv");
+    }
+
+    #[test]
+    fn parallel_schema_workers_keep_separate_transactions() {
+        let on_worker = || {
+            (
+                SessionKey::for_connection(None),
+                SessionKey::for_connection(None),
+            )
+        };
+        let first = on_worker();
+        let second = thread::spawn(on_worker).join().unwrap();
+        assert_eq!(first.0, first.1);
+        assert_eq!(second.0, second.1);
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.0, SessionKey::Catalog);
     }
 
     #[test]
