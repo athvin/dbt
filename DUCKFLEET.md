@@ -51,6 +51,30 @@ pool returns an invalid request, an unauthorized pool returns a policy refusal,
 and a known pool without eligible workers returns a temporary placement failure.
 The adapter retries temporary placement failures on the selected pool.
 
+### Share isolated compute across tests
+
+With a gateway that supports compute groups, declare the pod size once and put
+the group name on the folder of tests that should share it.
+
+```yaml
+vars:
+  duckfleet_compute_groups:
+    mart_checks: {cpu: 2, memory: 2Gi, disk: 4Gi}
+data_tests:
+  my_project:
+    marts:
+      +meta: {platform: {group: mart_checks}}
+```
+
+During a dbt invocation, each member opens a fresh session on that pod.
+The gateway runs one member at a time and meters the physical pod once.
+A member can declare a minimum CPU, memory or disk requirement. The gateway
+rejects a minimum that exceeds the group's declared size before executing SQL.
+
+The adapter renews each live group lease every 20 seconds and releases it on
+shutdown. If dbt exits unexpectedly, the lease expires after 60 seconds.
+A group also retires after 60 idle seconds between members.
+
 ## Keeping up with upstream
 
 **How often.** Sync on every upstream v2 release, and at least weekly. The

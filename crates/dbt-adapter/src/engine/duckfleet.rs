@@ -47,6 +47,8 @@
 //! macro path does carry `State`, so sized models work; this fallback only ever
 //! degrades toward persistent, never mis-sizes.
 
+mod groups;
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Arc, Mutex, Weak};
@@ -94,6 +96,7 @@ pub struct DuckFleetSidecarClient {
     sessions: Mutex<HashMap<String, DuckFleetSession>>,
     /// Resolved per-node `meta.platform` for the first open and any reconnect.
     pending_platform: Mutex<HashMap<String, JsonValue>>,
+    groups: Mutex<HashMap<String, String>>,
     /// The dbt `invocation_id`, learned from the first `State`/`QueryCtx` that
     /// carries one. Until then (or if dbt never supplies one) sessions use
     /// `fallback_invocation_id`, a UUID minted for this client (one per process).
@@ -132,6 +135,7 @@ impl DuckFleetSidecarClient {
             agent,
             sessions: Mutex::new(HashMap::new()),
             pending_platform: Mutex::new(HashMap::new()),
+            groups: Mutex::new(HashMap::new()),
             invocation_id: Mutex::new(None),
             fallback_invocation_id: uuid::Uuid::new_v4().to_string(),
             me: me.clone(),
@@ -167,12 +171,13 @@ impl DuckFleetSidecarClient {
     fn open_session(&self, connection_name: &str, platform: JsonValue) -> AdapterResult<String> {
         // One session = one node execution, so a fresh model_run_id per open.
         let model_run_id = (connection_name != "dbt").then(|| uuid::Uuid::new_v4().to_string());
-        let body = session_open_body(
+        let mut body = session_open_body(
             connection_name,
-            platform,
+            platform.clone(),
             &self.current_invocation_id(),
             model_run_id.as_deref(),
         );
+        self.bind_group(&platform, &mut body)?;
         let started = Instant::now();
         loop {
             match self
@@ -449,6 +454,7 @@ impl SidecarClient for DuckFleetSidecarClient {
             let _execution = session.execution.lock().unwrap();
             self.close_session_id(&session.id);
         }
+        self.release_groups();
         Ok(())
     }
 
@@ -784,7 +790,8 @@ fn invocation_id_from_state(state: Option<&State>) -> Option<String> {
 }
 
 fn platform_from_state(state: Option<&State>) -> Option<JsonValue> {
-    let platform = state?
+    let state = state?;
+    let platform = state
         .lookup("model", &[])?
         .get_attr("config")
         .ok()?
@@ -795,7 +802,9 @@ fn platform_from_state(state: Option<&State>) -> Option<JsonValue> {
     if platform.is_none() || platform.is_undefined() {
         return None;
     }
-    serde_json::to_value(&platform).ok()
+    let mut value = serde_json::to_value(&platform).ok()?;
+    groups::resolve_declaration(state, &mut value);
+    Some(value)
 }
 
 fn compute_from_platform(platform_json: &JsonValue) -> JsonValue {
