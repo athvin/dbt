@@ -70,6 +70,10 @@ models:
 The adapter sends the resolved map when opening the node's session. The
 gateway applies its tag limits and records that map on the node's statements.
 
+Set `session_tags: {team: demo}` on a DuckFleet output in `profiles.yml` to
+label every session, including catalog discovery with no current dbt node.
+Node tags take precedence over a profile default for the same key.
+
 ## Keeping up with upstream
 
 **How often.** Sync on every upstream v2 release, and at least weekly. The
