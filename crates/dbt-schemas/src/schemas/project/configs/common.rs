@@ -1,8 +1,8 @@
 use dbt_adapter_core::AdapterType;
 use dbt_proc_macros::{DefaultTo, WarehouseScope};
 use dbt_yaml::DbtSchema;
-use serde::{Deserialize, Serialize};
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1861,6 +1861,24 @@ pub(crate) fn unrendered_value_eq(a: Option<&YmlValue>, b: Option<&YmlValue>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duckfleet_inherits_tags_per_key_without_changing_other_platform_settings() {
+        let parent=serde_json::from_value(serde_json::json!({"platform":{"pool":"parent","tags":{"team":"finance","tier":"prod"}}})).unwrap();
+        let initial: Option<IndexMap<String, YmlValue>> = serde_json::from_value(
+            serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk"}}}),
+        )
+        .unwrap();
+        let mut child = initial.clone();
+        inherit_platform_tags(AdapterType::DuckFleet, &mut child, &parent);
+        assert_eq!(
+            serde_json::to_value(&child).unwrap(),
+            serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk","tier":"prod"}}})
+        );
+        let mut other = initial.clone();
+        inherit_platform_tags(AdapterType::Snowflake, &mut other, &parent);
+        assert_eq!(other, initial);
+    }
 
     #[test]
     fn test_take_databricks_catalog_alias_moves_catalog_when_database_unset() {
