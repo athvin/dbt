@@ -1,0 +1,7 @@
+kind: Features
+body: DuckFleet projects can select a named persistent pool and attach inherited per-key tags to dbt node sessions.
+time: 2026-11-29T00:49:56.648625-08:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

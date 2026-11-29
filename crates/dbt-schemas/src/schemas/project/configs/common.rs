@@ -1,7 +1,34 @@
 use dbt_adapter_core::AdapterType;
 use dbt_proc_macros::{DefaultTo, WarehouseScope};
 use dbt_yaml::DbtSchema;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use serde_with::skip_serializing_none;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::LazyLock;
+
+use dbt_common::ErrorCode;
+use dbt_common::tracing::dbt_emit::emit_error_log_message;
+use dbt_common::tracing::emit::emit_trace_event;
+use dbt_telemetry::StateModifiedDiff;
+
+use crate::schemas::common::{ClusterConfig, DocsConfig, Schedule};
+use crate::schemas::common::{PartitionConfig, RowFilterConfig};
+use crate::schemas::manifest::GrantAccessToTarget;
+use crate::schemas::project::configs::config_merge::TblProperties;
+use crate::schemas::project::configs::model_config::DataLakeObjectCategory;
+use crate::schemas::project::dbt_project::{ResolvableConfig, ResolvedConfig};
+use crate::schemas::serde::PartitionsConfig;
+use crate::schemas::serde::QueryTag;
+use crate::schemas::serde::RefreshableConfig;
+use crate::schemas::serde::StringOrArrayOfStrings;
+use crate::schemas::serde::{
+    IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrInteger, bool_or_string_bool,
+    f64_or_string_f64, hours_to_expiration_or_string_omissible, u64_or_string_u64,
+};
+
 // Type aliases for clarity
 type YmlValue = dbt_yaml::Value;
 
@@ -9,8 +36,8 @@ type YmlValue = dbt_yaml::Value;
 /// their usual node-level replacement semantics.
 pub(crate) fn inherit_platform_tags(
     adapter: AdapterType,
-    child: &mut Option<indexmap::IndexMap<String, YmlValue>>,
-    parent: &Option<indexmap::IndexMap<String, YmlValue>>,
+    child: &mut Option<IndexMap<String, YmlValue>>,
+    parent: &Option<IndexMap<String, YmlValue>>,
 ) {
     match adapter {
         AdapterType::DuckFleet => {}
@@ -44,33 +71,6 @@ pub(crate) fn inherit_platform_tags(
         platform.insert(YmlValue::string("tags".to_owned()), parent_tags.clone());
     }
 }
-
-use indexmap::IndexMap;
-use serde_with::skip_serializing_none;
-use std::collections::BTreeMap;
-use std::fmt;
-use std::ops::{Deref, DerefMut};
-use std::sync::LazyLock;
-
-use dbt_common::ErrorCode;
-use dbt_common::tracing::dbt_emit::emit_error_log_message;
-use dbt_common::tracing::emit::emit_trace_event;
-use dbt_telemetry::StateModifiedDiff;
-
-use crate::schemas::common::{ClusterConfig, DocsConfig, Schedule};
-use crate::schemas::common::{PartitionConfig, RowFilterConfig};
-use crate::schemas::manifest::GrantAccessToTarget;
-use crate::schemas::project::configs::config_merge::TblProperties;
-use crate::schemas::project::configs::model_config::DataLakeObjectCategory;
-use crate::schemas::project::dbt_project::{ResolvableConfig, ResolvedConfig};
-use crate::schemas::serde::PartitionsConfig;
-use crate::schemas::serde::QueryTag;
-use crate::schemas::serde::RefreshableConfig;
-use crate::schemas::serde::StringOrArrayOfStrings;
-use crate::schemas::serde::{
-    IndexesConfig, OmissibleGrantConfig, PrimaryKeyConfig, StringOrInteger, bool_or_string_bool,
-    f64_or_string_f64, hours_to_expiration_or_string_omissible, u64_or_string_u64,
-};
 
 #[track_caller]
 pub fn log_state_mod_diff<I>(unique_id: impl AsRef<str>, node_type: impl AsRef<str>, checks: I)
@@ -1861,6 +1861,24 @@ pub(crate) fn unrendered_value_eq(a: Option<&YmlValue>, b: Option<&YmlValue>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duckfleet_inherits_tags_per_key_without_changing_other_platform_settings() {
+        let parent=serde_json::from_value(serde_json::json!({"platform":{"pool":"parent","tags":{"team":"finance","tier":"prod"}}})).unwrap();
+        let initial: Option<IndexMap<String, YmlValue>> = serde_json::from_value(
+            serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk"}}}),
+        )
+        .unwrap();
+        let mut child = initial.clone();
+        inherit_platform_tags(AdapterType::DuckFleet, &mut child, &parent);
+        assert_eq!(
+            serde_json::to_value(&child).unwrap(),
+            serde_json::json!({"platform":{"cpu":2,"tags":{"team":"risk","tier":"prod"}}})
+        );
+        let mut other = initial.clone();
+        inherit_platform_tags(AdapterType::Snowflake, &mut other, &parent);
+        assert_eq!(other, initial);
+    }
 
     #[test]
     fn test_take_databricks_catalog_alias_moves_catalog_when_database_unset() {

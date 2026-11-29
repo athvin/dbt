@@ -51,6 +51,25 @@ pool returns an invalid request, an unauthorized pool returns a policy refusal,
 and a known pool without eligible workers returns a temporary placement failure.
 The adapter retries temporary placement failures on the selected pool.
 
+### Tags on dbt nodes
+
+Set string tags on `meta.platform.tags` in the project, on a folder, or on
+individual models, seeds, snapshots and tests. Each key inherits independently.
+For example, a model in the following folder inherits both `team` and
+`cost_center`. An inline `config(meta={'platform': {'tags': {'team': 'risk'}}})`
+on one model overrides its team and preserves the cost center.
+
+```yaml
+models:
+  my_project:
+    +meta: {platform: {tags: {cost_center: analytics}}}
+    marts:
+      +meta: {platform: {tags: {team: finance}}}
+```
+
+The adapter sends the resolved map when opening the node's session. The
+gateway applies its tag limits and records that map on the node's statements.
+
 ### Share isolated compute across tests
 
 With a gateway that supports compute groups, declare the pod size once and put
