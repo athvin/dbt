@@ -1,0 +1,7 @@
+kind: Features
+body: DuckFleet data tests can share an isolated pod during a dbt invocation while retaining separate sessions and statement history.
+time: 2026-11-29T00:51:50.636454-08:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

@@ -184,6 +184,11 @@ impl AdapterStore {
         &self.declared
     }
 
+    /// Read an adapter already used by this invocation without opening an unused target.
+    pub fn get_built(&self, adapter_type: AdapterType) -> Option<Arc<Adapter>> {
+        self.built.lock().ok()?.get(&adapter_type).cloned()
+    }
+
     /// Whether `adapter_type` has been built yet. For tests and diagnostics: the
     /// laziness is a property worth being able to assert.
     pub fn is_built(&self, adapter_type: AdapterType) -> bool {
@@ -251,6 +256,8 @@ mod tests {
             calls.lock().unwrap().is_empty(),
             "constructing built nothing"
         );
+        assert!(store.get_built(AdapterType::Snowflake).is_none());
+        assert!(calls.lock().unwrap().is_empty());
         assert!(!store.is_built(AdapterType::Snowflake));
         assert!(!store.is_built(AdapterType::Bigquery));
     }
