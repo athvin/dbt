@@ -768,7 +768,7 @@ impl Statement for DuckFleetStatement {
     }
 
     fn cancel(&mut self) -> adbc_core::error::Result<()> {
-        self.client.cancel_node(&Some(self.key.clone()));
+        self.client.cancel_node(&self.key);
         Ok(())
     }
 
