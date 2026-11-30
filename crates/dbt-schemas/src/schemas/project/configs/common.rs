@@ -236,6 +236,12 @@ pub struct WarehouseSpecificNodeConfig {
     #[warehouse(valid(all_nodes))]
     pub file_format: Option<String>,
 
+    // DuckFleet (DuckLake physical layout)
+    #[warehouse(valid(Model))]
+    pub partitioned_by: Option<StringOrArrayOfStrings>,
+    #[warehouse(valid(Model))]
+    pub sorted_by: Option<StringOrArrayOfStrings>,
+
     // Databricks
     #[warehouse(valid(all_nodes))]
     pub catalog_name: Option<String>,
@@ -802,6 +808,8 @@ pub fn same_warehouse_config(
     let zorder_eq = self_wh.zorder == other_wh.zorder;
     let skip_optimize_eq = self_wh.skip_optimize == other_wh.skip_optimize;
     let clustered_by_eq = self_wh.clustered_by == other_wh.clustered_by;
+    let partitioned_by_eq = self_wh.partitioned_by == other_wh.partitioned_by;
+    let sorted_by_eq = self_wh.sorted_by == other_wh.sorted_by;
     let buckets_eq = self_wh.buckets == other_wh.buckets;
     let catalog_eq = self_wh.catalog == other_wh.catalog;
     let databricks_tags_eq = self_wh.databricks_tags == other_wh.databricks_tags;
@@ -915,6 +923,8 @@ pub fn same_warehouse_config(
         && zorder_eq
         && skip_optimize_eq
         && clustered_by_eq
+        && partitioned_by_eq
+        && sorted_by_eq
         && buckets_eq
         && catalog_eq
         && databricks_tags_eq
@@ -1205,6 +1215,22 @@ pub fn same_warehouse_config(
                     Some((
                         format!("{:?}", &self_wh.clustered_by),
                         format!("{:?}", &other_wh.clustered_by),
+                    )),
+                ),
+                (
+                    "partitioned_by",
+                    partitioned_by_eq,
+                    Some((
+                        format!("{:?}", &self_wh.partitioned_by),
+                        format!("{:?}", &other_wh.partitioned_by),
+                    )),
+                ),
+                (
+                    "sorted_by",
+                    sorted_by_eq,
+                    Some((
+                        format!("{:?}", &self_wh.sorted_by),
+                        format!("{:?}", &other_wh.sorted_by),
                     )),
                 ),
                 (

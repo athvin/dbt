@@ -127,6 +127,10 @@ pub struct ProjectModelConfig {
     pub cluster_by: Option<ClusterConfig>,
     #[serde(rename = "+clustered_by")]
     pub clustered_by: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+partitioned_by")]
+    pub partitioned_by: Option<StringOrArrayOfStrings>,
+    #[serde(rename = "+sorted_by")]
+    pub sorted_by: Option<StringOrArrayOfStrings>,
     #[serde(
         default,
         rename = "+column_types",
@@ -727,6 +731,8 @@ impl TypedRecursiveConfig for ProjectModelConfig {
             || self.propagate.is_some()
             || self.cluster_by.is_some()
             || self.clustered_by.is_some()
+            || self.partitioned_by.is_some()
+            || self.sorted_by.is_some()
             || self.column_types.is_some()
             || self.compute.is_some()
             || self.concurrent_batches.is_some()
@@ -1155,6 +1161,8 @@ impl From<ProjectModelConfig> for ModelConfig {
                 auto_liquid_cluster: config.auto_liquid_cluster,
                 zorder: config.zorder,
                 clustered_by: config.clustered_by,
+                partitioned_by: config.partitioned_by,
+                sorted_by: config.sorted_by,
                 buckets: config.buckets,
                 catalog: config.catalog,
                 databricks_tags: config.databricks_tags,
@@ -1365,6 +1373,8 @@ impl From<ModelConfig> for ProjectModelConfig {
             auto_liquid_cluster: warehouse_specific.auto_liquid_cluster,
             zorder: warehouse_specific.zorder,
             clustered_by: warehouse_specific.clustered_by,
+            partitioned_by: warehouse_specific.partitioned_by,
+            sorted_by: warehouse_specific.sorted_by,
             buckets: warehouse_specific.buckets,
             catalog: warehouse_specific.catalog,
             databricks_tags: warehouse_specific.databricks_tags,

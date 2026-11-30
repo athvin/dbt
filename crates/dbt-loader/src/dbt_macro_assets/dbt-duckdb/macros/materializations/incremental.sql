@@ -108,6 +108,10 @@
          on one connection, ensuring the temp table is visible to the subsequent DML. --#}
     {% set create_tmp_sql = create_table_as(temporary, temp_relation, compiled_code) %}
     {% set build_sql = create_tmp_sql ~ ";\n" ~ build_sql %}
+    {% if target.type == 'duckfleet' %}
+      {# Apply changes inside the same write transaction, before the incremental DML. #}
+      {% set build_sql = duckfleet_incremental_layout(target_relation) ~ build_sql %}
+    {% endif %}
 
   {% endif %}
 

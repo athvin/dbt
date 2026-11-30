@@ -1,0 +1,7 @@
+kind: Features
+body: DuckFleet table and incremental models accept partitioned_by and sorted_by column lists for DuckLake physical layout.
+time: 2026-11-29T09:11:27.649227-08:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

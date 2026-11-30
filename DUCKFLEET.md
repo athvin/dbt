@@ -98,6 +98,37 @@ The adapter renews each live group lease every 20 seconds and releases it on
 shutdown. If dbt exits unexpectedly, the lease expires after 60 seconds.
 A group also retires after 60 idle seconds between members.
 
+## DuckLake table layout
+
+With DuckDB 2.0.1 and DuckLake, table and incremental SQL models can declare an
+ordered list of partition columns and an ordered list of sort columns. Use the
+column names produced by the model. The adapter quotes each name as an identifier.
+
+```sql
+{{ config(materialized='incremental', incremental_strategy='append',
+          partitioned_by=['event_date'], sorted_by=['customer_id', 'event_ts']) }}
+select event_date, customer_id, event_ts, event_id
+from {{ ref('staged_events') }}
+{% if is_incremental() %}
+where event_id > (select coalesce(max(event_id), -1) from {{ this }})
+{% endif %}
+```
+
+A full refresh creates the layout before loading the first row. An incremental
+append keeps the existing table and applies the declared keys to subsequent
+files. Omitting a setting preserves that dimension of the current layout.
+Passing an empty list clears it for future writes. Changing the keys leaves old
+files readable under their original partition specification. To rewrite all
+existing data under the new specification, run
+`dbt build --full-refresh --select <model>` with a replayable full source.
+
+DuckLake compaction merges compatible small files within a partition. It can
+reduce file count while files belonging to an older partition specification
+remain. Use physical columns for keys. Expressions, sort directions and other
+SQL clauses are outside this configuration. Views have no physical layout.
+
+The [layout benchmark](docs/benchmarks/duckfleet-layout.md) compares selective reads, broad scans, file sizes, writes and compaction across five layouts.
+
 ## Keeping up with upstream
 
 **How often.** Sync on every upstream v2 release, and at least weekly. The
