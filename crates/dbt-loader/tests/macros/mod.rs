@@ -7,6 +7,7 @@ mod databricks_catalog;
 mod databricks_metadata;
 mod delete_insert;
 mod duckdb;
+mod duckfleet;
 mod equals;
 mod function_grants;
 mod multi_adapter;

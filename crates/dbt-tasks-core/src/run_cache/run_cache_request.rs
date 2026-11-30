@@ -681,6 +681,10 @@ fn warehouse_specific_semantic_extra_config(
     insert_json(&mut extras, "cluster_by", whc.cluster_by.as_ref())?;
     insert_json(&mut extras, "partition_by", whc.partition_by.as_ref())?;
 
+    // DuckFleet
+    insert_json(&mut extras, "partitioned_by", whc.partitioned_by.as_ref())?;
+    insert_json(&mut extras, "sorted_by", whc.sorted_by.as_ref())?;
+
     // Databricks
     insert_json(
         &mut extras,

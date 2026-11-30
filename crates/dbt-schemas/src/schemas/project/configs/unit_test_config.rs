@@ -474,6 +474,8 @@ impl From<ProjectUnitTestConfig> for UnitTestConfig {
                 catalog_name: config.catalog_name,
                 location_root: config.location_root,
                 use_uniform: None,
+                partitioned_by: None,
+                sorted_by: None,
                 tblproperties: config.tblproperties,
                 include_full_name_in_path: config.include_full_name_in_path,
                 liquid_clustered_by: config.liquid_clustered_by,
