@@ -1833,6 +1833,7 @@ pub enum ShowOptions {
     // hidden internal-only:
     RawLineage,
     TaskGraph,
+    TaskDispatch,
 }
 
 #[derive(ValueEnum, Clone, Debug, Serialize, Deserialize, Default)]

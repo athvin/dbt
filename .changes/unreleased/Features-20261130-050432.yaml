@@ -1,0 +1,7 @@
+kind: Features
+body: Report when a blocking worker starts remote node execution with --show taskdispatch.
+time: 2026-11-30T05:04:32.132137-05:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

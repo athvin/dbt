@@ -107,6 +107,14 @@ operation, phase, dbt node IDs and prerequisite indices before execution.
 Follow the prerequisite indices to see which blocking tests must finish
 before a model can run. Use `run_results.json` for the final outcomes.
 
+For ordinary SQL models, data tests and unit tests on the standalone remote execution
+path, add `taskdispatch` to the `--show` list. A `task_dispatch` record is
+emitted as the blocking worker begins executing the node. Its `content`
+contains the node's unique ID. Its trace ID and `time_unix_nano` place it
+within the invocation. Use these records to measure dispatch after thread
+contention. A skipped node has no execution dispatch. Microbatch, cache-reuse
+and sidecar execution use separate paths.
+
 ## DuckLake table layout
 
 With DuckDB 2.0.1 and DuckLake, table and incremental SQL models can declare an
