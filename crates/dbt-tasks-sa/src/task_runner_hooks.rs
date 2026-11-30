@@ -5,6 +5,7 @@ use dbt_adapter::Adapter;
 use dbt_common::FsError;
 use dbt_common::FsResult;
 use dbt_common::cancellation::CancellationToken;
+use dbt_common::tracing::emit::emit_info_event;
 use dbt_dag::schedule::Schedule;
 use dbt_jinja_utils::jinja_environment::JinjaEnv;
 use dbt_schema_store::DataStoreTrait;
@@ -20,7 +21,8 @@ use dbt_tasks_core::context::TaskRunnerCtx;
 use dbt_tasks_core::context_factory::ExtendedTaskRunnerCtxFactory;
 use dbt_tasks_core::metricflow::MetricflowClient;
 use dbt_tasks_core::task::Task;
-use petgraph::Graph;
+use dbt_telemetry::ShowResult;
+use petgraph::{Direction, Graph};
 
 use crate::context::EmptyExtendedTaskRunnerCtxFactory;
 
@@ -62,8 +64,37 @@ impl TaskRunnerHooks for DefaultTaskRunnerHooks {
         Ok(Box::new(EmptyExtendedTaskRunnerCtxFactory))
     }
 
-    fn show_taskgraph(&self, _graph: &Graph<Arc<dyn Task>, ()>) {
-        // TODO: implement show_taskgraph
+    fn show_taskgraph(&self, graph: &Graph<Arc<dyn Task>, ()>) {
+        let tasks: Vec<_> = graph
+            .node_indices()
+            .map(|index| {
+                let task = &graph[index];
+                let mut nodes: Vec<_> = task
+                    .dbt_nodes()
+                    .iter()
+                    .map(|node| node.unique_id().to_owned())
+                    .collect();
+                nodes.sort_unstable();
+                let mut prerequisites: Vec<_> = graph
+                    .neighbors_directed(index, Direction::Incoming)
+                    .map(|parent| parent.index())
+                    .collect();
+                prerequisites.sort_unstable();
+                serde_json::json!({
+                    "index": index.index(),
+                    "type": task.task_type(),
+                    "work_node_id": task.work_node_id(),
+                    "phase": task.task_phase().map(|phase| phase.to_string()),
+                    "nodes": nodes,
+                    "prerequisites": prerequisites,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({ "tasks": tasks });
+        emit_info_event(
+            ShowResult::new_text(report.to_string(), "task_graph", "Execution task graph"),
+            None,
+        );
     }
 
     fn will_run(&self, _run_task_args: &RunTasksArgs, _schedule: &Schedule<String>) {

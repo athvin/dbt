@@ -1,0 +1,7 @@
+kind: Fixes
+body: Emit the resolved execution tasks and their prerequisites when --show taskgraph is requested.
+time: 2026-11-30T03:02:30.57046-05:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core
