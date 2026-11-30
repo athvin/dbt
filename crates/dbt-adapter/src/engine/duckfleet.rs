@@ -47,8 +47,20 @@
 //! macro path does carry `State`, so sized models work; this fallback only ever
 //! degrades toward persistent, never mis-sizes.
 
+//!
+//! Set `DBT_ENGINE_EXPERIMENTAL_DUCKFLEET_CLIENT_TIMING=1` to emit
+//! `duckfleet_transport` show results. With `--otel-file-name run.jsonl`
+//! their JSON content is available in the dbt trace. Open records carry the
+//! invocation, node, session and retry count. Query records carry the gateway
+//! request and session IDs, local elapsed microseconds to headers, first
+//! nonempty body read, first decoded batch when fetched and completion after
+//! consumption. Open time belongs to the session once. Gateway queue and
+//! engine intervals lie inside the client's request interval. A session close records
+//! its reason and, when a thread rebinds its handle, the incoming node.
+
 mod groups;
 mod results;
+mod timing;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -95,6 +107,13 @@ enum SessionKey {
 }
 
 impl SessionKey {
+    fn connection_name(&self) -> &str {
+        match self {
+            Self::Node(node) => node,
+            Self::Catalog | Self::Worker(_) => "dbt",
+        }
+    }
+
     fn for_connection(node: Option<String>) -> Self {
         match node.filter(|name| !name.is_empty()) {
             Some(name) => Self::Node(name),
@@ -116,6 +135,7 @@ pub struct DuckFleetSidecarClient {
     // A parked compile handle can outlive execution on another thread (athvin/duck-fleet#327).
     handle_counts: Mutex<HashMap<SessionKey, usize>>,
     session_tags: JsonMap<String, JsonValue>,
+    client_timing: bool,
     // Only send verdicts for executions opened by this authenticated gateway client.
     result_runs: Mutex<HashMap<(String, String), results::NodeExecution>>,
     /// Resolved per-node `meta.platform` for the first open and any reconnect.
@@ -183,6 +203,7 @@ impl DuckFleetSidecarClient {
             sessions: Mutex::new(HashMap::new()),
             handle_counts: Mutex::new(HashMap::new()),
             session_tags,
+            client_timing: dbt_flags::DUCKFLEET_CLIENT_TIMING.enabled(),
             result_runs: Mutex::new(HashMap::new()),
             pending_platform: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
@@ -225,21 +246,73 @@ impl DuckFleetSidecarClient {
         invocation: &str,
         run: Option<&str>,
     ) -> AdapterResult<String> {
-        let mut body = session_open_body(connection_name, platform.clone(), invocation, run);
-        merge_session_tags(&mut body, &self.session_tags);
-        self.bind_group(&platform, &mut body)?;
+        let observation = self.client_timing.then(timing::Clock::new);
+        let mut attempts = 0_u32;
+        let mut attempt_intervals = Vec::new();
+        let mut first_attempt_us = None;
+        let result = (|| {
+            let mut body = session_open_body(connection_name, platform.clone(), invocation, run);
+            merge_session_tags(&mut body, &self.session_tags);
+            self.bind_group(&platform, &mut body)?;
+            first_attempt_us = observation.as_ref().map(timing::Clock::elapsed_us);
+            self.try_open_session(
+                body,
+                &mut attempts,
+                observation.as_ref(),
+                &mut attempt_intervals,
+            )
+        })();
+        if let Some(clock) = observation {
+            let last_observed = if result.is_ok() {
+                "session_ready"
+            } else if attempts > 0 {
+                "open_attempt"
+            } else {
+                "setup"
+            };
+            clock.emit(clock.elapsed_us(), json!({
+                "operation": "session_open", "node": connection_name, "invocation": invocation,
+                "session": result.as_ref().ok(), "ok": result.is_ok(), "complete": result.is_ok(),
+                "last_observed": last_observed, "attempts": attempts, "first_attempt_us": first_attempt_us,
+                "attempt_intervals": attempt_intervals
+            }));
+        }
+        result
+    }
+
+    fn try_open_session(
+        &self,
+        body: JsonValue,
+        attempts: &mut u32,
+        clock: Option<&timing::Clock>,
+        intervals: &mut Vec<JsonValue>,
+    ) -> AdapterResult<String> {
         let started = Instant::now();
         loop {
-            match self
+            *attempts += 1;
+            let begin_us = clock.map(timing::Clock::elapsed_us);
+            let result = self
                 .agent
                 .post(self.url("/v1/sessions"))
                 .header("Authorization", &self.auth_header)
                 .header("Content-Type", "application/json")
-                .send_json(body.clone())
-            {
+                .send_json(body.clone());
+            // The end marks receipt of headers or return of a transport error.
+            // A gap before the next interval includes the adapter's retry delay.
+            let end_us = clock.map(timing::Clock::elapsed_us);
+            let mut record = |status: Option<u16>, outcome: &str, will_retry: bool| {
+                if let (Some(begin_us), Some(end_us)) = (begin_us, end_us) {
+                    intervals.push(
+                        json!({"begin_us": begin_us, "end_us": end_us, "http_status": status,
+                                          "outcome": outcome, "will_retry": will_retry}),
+                    );
+                }
+            };
+            match result {
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     if (200..300).contains(&status) {
+                        record(Some(status), "response_headers", false);
                         let parsed = resp.body_mut().read_json::<JsonValue>().map_err(|e| {
                             AdapterError::new(
                                 AdapterErrorKind::Driver,
@@ -258,7 +331,21 @@ impl DuckFleetSidecarClient {
                         return Ok(session_id.to_string());
                     }
                     let failure = read_failure(status, resp);
-                    if failure.waitable_on_open() && started.elapsed().as_secs() < OPEN_RETRY_SECS {
+                    let retry =
+                        failure.waitable_on_open() && started.elapsed().as_secs() < OPEN_RETRY_SECS;
+                    // Only report recognized protocol values. Error text and unknown
+                    // codes may contain data supplied by a server or intermediary.
+                    let outcome = match failure.kind.as_deref() {
+                        Some("capacity") => "capacity",
+                        Some("draining") => "draining",
+                        Some("starting") => "starting",
+                        Some("not_placeable") => "not_placeable",
+                        Some("unauthorized") => "unauthorized",
+                        Some("forbidden") => "forbidden",
+                        _ => "http_error",
+                    };
+                    record(Some(status), outcome, retry);
+                    if retry {
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
@@ -267,7 +354,9 @@ impl DuckFleetSidecarClient {
                 Err(err) => {
                     // Transport failure: unknown outcome. Keep waiting out a placing
                     // session (the pod may still be coming up) until the budget is spent.
-                    if started.elapsed().as_secs() < OPEN_RETRY_SECS {
+                    let retry = started.elapsed().as_secs() < OPEN_RETRY_SECS;
+                    record(None, "transport_error", retry);
+                    if retry {
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
@@ -277,13 +366,33 @@ impl DuckFleetSidecarClient {
         }
     }
 
-    fn close_session_id(&self, session_id: &str) {
-        // Best-effort: a close failure only means the gateway will reap it on idle.
-        let _ = self
+    fn close_session_id(&self, session_id: &str, reason: &str, incoming: Option<&SessionKey>) {
+        // Closing remains best-effort. The observation records whether the gateway acknowledged it.
+        let observation = self.client_timing.then(timing::Clock::new);
+        let mut result = self
             .agent
             .delete(self.url(&format!("/v1/sessions/{session_id}")))
             .header("Authorization", &self.auth_header)
             .call();
+        if let Some(clock) = observation {
+            let status = result.as_ref().ok().map(|r| r.status());
+            let closed = result
+                .as_mut()
+                .ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| {
+                    let body: JsonValue =
+                        serde_json::from_reader(r.body_mut().as_reader().take(4096)).ok()?;
+                    body.get("closed")?.as_bool()
+                });
+            let ok = closed == Some(true);
+            clock.emit(clock.elapsed_us(), json!({
+                "operation": "session_close", "session": session_id, "invocation": self.current_invocation_id(),
+                "reason": reason, "incoming_node": incoming.map(SessionKey::connection_name),
+                "http_status": status.map(|s| s.as_u16()), "closed": closed, "complete": ok, "ok": ok,
+                "last_observed": if status.is_some() { "close_response" } else { "close_attempt" }
+            }));
+        }
     }
 
     /// Get the open session for `key`, opening one (sized from any pending
@@ -315,7 +424,7 @@ impl DuckFleetSidecarClient {
         if let Some(existing) = sessions.get(key) {
             let existing = existing.clone();
             drop(sessions);
-            self.close_session_id(&session_id);
+            self.close_session_id(&session_id, "duplicate_open", None);
             return Ok(existing);
         }
         let session = DuckFleetSession {
@@ -367,8 +476,36 @@ impl DuckFleetSidecarClient {
         sql: &str,
         fetch: bool,
     ) -> AdapterResult<Option<RecordBatch>> {
+        let observation = self.client_timing.then(timing::Clock::new);
+        let request = Uuid::new_v4().to_string();
+        let result = self.read_query(session_id, &request, sql, fetch, observation.as_ref());
+        if let Some(clock) = observation {
+            let complete = result.is_ok() && !clock.read_error.get();
+            let last_observed = if complete {
+                "consumed"
+            } else {
+                clock.last_received()
+            };
+            clock.emit(clock.elapsed_us(), json!({
+                "operation": "query", "session": session_id, "request": request,
+                "fetch": fetch, "ok": result.is_ok(), "complete": complete, "last_observed": last_observed,
+                "headers_us": clock.headers_us, "first_body_us": clock.first_body_us,
+                "first_batch_us": clock.first_batch_us, "bytes": clock.bytes, "read_error": clock.read_error
+            }));
+        }
+        result
+    }
+
+    fn read_query(
+        &self,
+        session_id: &str,
+        request: &str,
+        sql: &str,
+        fetch: bool,
+        observation: Option<&timing::Clock>,
+    ) -> AdapterResult<Option<RecordBatch>> {
         let body = json!({
-            "request_id": Uuid::new_v4().to_string(),
+            "request_id": request,
             "sql": sql,
             "parameters": [],
             "context": {},
@@ -380,18 +517,33 @@ impl DuckFleetSidecarClient {
             .header("Content-Type", "application/json")
             .send_json(body)
             .map_err(transport_error)?;
+        if let Some(clock) = observation {
+            clock.headers_us.set(Some(clock.elapsed_us()));
+        }
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(read_failure(status, resp).into_adapter_error());
         }
+        let reader = resp.into_body().into_reader();
+        match observation {
+            Some(clock) => {
+                Self::consume_query(timing::BodyReader { reader, clock }, fetch, Some(clock))
+            }
+            None => Self::consume_query(reader, fetch, None),
+        }
+    }
+
+    fn consume_query(
+        mut reader: impl Read,
+        fetch: bool,
+        clock: Option<&timing::Clock>,
+    ) -> AdapterResult<Option<RecordBatch>> {
         if !fetch {
             // Drain and drop the body so the connection is reusable.
-            let mut reader = resp.into_body().into_reader();
             let mut sink = Vec::new();
             let _ = reader.read_to_end(&mut sink);
             return Ok(None);
         }
-        let reader = resp.into_body().into_reader();
         let stream = arrow_ipc::reader::StreamReader::try_new(reader, None).map_err(|e| {
             AdapterError::new(
                 AdapterErrorKind::Arrow,
@@ -401,12 +553,18 @@ impl DuckFleetSidecarClient {
         let schema: SchemaRef = stream.schema();
         let mut batches = Vec::new();
         for batch in stream {
-            batches.push(batch.map_err(|e| {
+            let batch = batch.map_err(|e| {
                 AdapterError::new(
                     AdapterErrorKind::Arrow,
                     format!("DuckFleet: Arrow decode error: {e}"),
                 )
-            })?);
+            })?;
+            if batches.is_empty()
+                && let Some(clock) = clock
+            {
+                clock.first_batch_us.set(Some(clock.elapsed_us()));
+            }
+            batches.push(batch);
         }
         let combined = arrow::compute::concat_batches(&schema, &batches).map_err(|e| {
             AdapterError::new(
@@ -456,20 +614,24 @@ impl DuckFleetSidecarClient {
         }
     }
 
-    fn bind(self: &Arc<Self>, key: SessionKey) -> DuckFleetConnection {
+    fn retain(&self, key: &SessionKey) {
         *self
             .handle_counts
             .lock()
             .unwrap()
             .entry(key.clone())
             .or_default() += 1;
+    }
+
+    fn bind(self: &Arc<Self>, key: SessionKey) -> DuckFleetConnection {
+        self.retain(&key);
         DuckFleetConnection {
             client: Arc::clone(self),
             key,
         }
     }
 
-    fn release(&self, key: &SessionKey) {
+    fn release(&self, key: &SessionKey, incoming: Option<&SessionKey>) {
         let session = {
             let mut handles = self.handle_counts.lock().unwrap();
             let count = handles
@@ -486,7 +648,15 @@ impl DuckFleetSidecarClient {
         };
         if let Some(session) = session {
             let _execution = session.execution.lock().unwrap();
-            self.close_session_id(&session.id);
+            self.close_session_id(
+                &session.id,
+                if incoming.is_some() {
+                    "rebind"
+                } else {
+                    "last_handle"
+                },
+                incoming,
+            );
         }
     }
 }
@@ -570,7 +740,7 @@ impl SidecarClient for DuckFleetSidecarClient {
         };
         for session in sessions {
             let _execution = session.execution.lock().unwrap();
-            self.close_session_id(&session.id);
+            self.close_session_id(&session.id, "shutdown", None);
         }
         self.release_groups();
         Ok(())
@@ -676,7 +846,10 @@ impl Connection for DuckFleetConnection {
     fn update_node_id(&mut self, node_id: Option<String>) {
         let key = SessionKey::for_connection(node_id);
         if key != self.key {
-            *self = self.client.bind(key);
+            // Transfer the handle exactly as bind followed by dropping the previous handle.
+            self.client.retain(&key);
+            let previous = std::mem::replace(&mut self.key, key);
+            self.client.release(&previous, Some(&self.key));
         }
     }
 
@@ -865,7 +1038,7 @@ impl Statement for DuckFleetStatement {
 
 impl Drop for DuckFleetConnection {
     fn drop(&mut self) {
-        self.client.release(&self.key);
+        self.client.release(&self.key, None);
     }
 }
 

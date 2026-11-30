@@ -170,9 +170,24 @@ pub static LIST_UDFS: FlagDef = FlagDef {
     docs_url: None,
 };
 
+/// Emit local DuckFleet client timing records for correlation with gateway history.
+pub static DUCKFLEET_CLIENT_TIMING: FlagDef = FlagDef {
+    name: "duckfleet_client_timing",
+    description: "Record DuckFleet HTTP session and statement timing in the dbt trace.",
+    stage: Stage::Experimental,
+    default: false,
+    remote: Remote::Never,
+    aliases: &[],
+    legacy_env: &[],
+    tracking: None,
+    remove_by: None,
+    docs_url: None,
+};
+
 /// Every flag declared in this crate.
 pub static ALL: &[&FlagDef] = &[
     &GIT_DEPS_FAST_PATH,
+    &DUCKFLEET_CLIENT_TIMING,
     &REQUIRE_REF_SEARCHES_NODE_PACKAGE_BEFORE_ROOT,
     &LATEST_VERSION_POINTER_ENABLED_BY_DEFAULT,
     &FRONTEND_PROTOCOL,

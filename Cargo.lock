@@ -2647,6 +2647,7 @@ dependencies = [
  "dbt-auth",
  "dbt-common",
  "dbt-env",
+ "dbt-flags",
  "dbt-frontend-common",
  "dbt-fusion-workspace-hack",
  "dbt-handles",

@@ -1,0 +1,7 @@
+kind: Features
+body: The experimental DuckFleet client timing flag records session opening, query response headers, first body read, first decoded batch and result consumption with gateway request IDs.
+time: 2026-11-30T12:55:00Z
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core
