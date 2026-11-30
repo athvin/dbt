@@ -19,11 +19,13 @@ use dbt_adapter::time_machine::{
 };
 use dbt_adapter_core::AdapterType;
 use dbt_common::constants::RUNNING;
+use dbt_common::io_args::ShowOptions;
 use dbt_common::stats::{NodeStatus, Stat};
 use dbt_common::status_reporter::report_completed;
 use dbt_common::tracing::dbt_emit::{
     emit_error_log_from_fs_error, emit_info_log_message, emit_warn_log_message,
 };
+use dbt_common::tracing::emit::emit_info_event;
 use dbt_common::tracing::span_info::{find_and_update_span_attrs, update_span_attrs};
 use dbt_common::warn_error_options::WarnErrorOptions;
 use dbt_common::{ErrorCode, FsResult, fs_err};
@@ -40,7 +42,7 @@ use dbt_tasks_core::task::TaskResult;
 use dbt_tasks_core::task::{TP, Task, run_blocking_task_operation, run_concurrent_task_operations};
 use dbt_tasks_core::task_spans::node_task_span_request;
 use dbt_tasks_core::visitor::SkipReason;
-use dbt_telemetry::{NodeComputeMode, NodeEvaluated, NodeSkipReason, NodeType};
+use dbt_telemetry::{NodeComputeMode, NodeEvaluated, NodeSkipReason, NodeType, ShowResult};
 
 use tracing::Instrument;
 use vortex_events::run_model_event;
@@ -536,6 +538,7 @@ impl Task for RunTask {
                                 let (status, result) = run_blocking_task_operation(move || {
                                     let unit_test =
                                         node_inner.as_any().downcast_ref::<DbtUnitTest>().unwrap();
+                                    emit_remote_dispatch(&ctx_inner, unit_test.unique_id());
                                     let result = execute_unit_test_remote(
                                         unit_test,
                                         &ctx_inner,
@@ -1408,11 +1411,27 @@ fn lake_compute_execution_path(
     }
 }
 
+// Call from inside the blocking worker. Runnable nodes can wait for a worker
+// after the visitor opens the run span.
+fn emit_remote_dispatch(ctx: &TaskRunnerCtx, unique_id: &str) {
+    if ctx.inner.arg.io.should_show(ShowOptions::TaskDispatch) {
+        emit_info_event(
+            ShowResult::new_text(
+                unique_id.to_owned(),
+                "task_dispatch",
+                "Remote node execution dispatch",
+            ),
+            None,
+        );
+    }
+}
+
 fn execute_remote_node(
     node: &dyn InternalDbtNodeAttributes,
     ctx: &TaskRunnerCtx,
     task_result: &TaskResult,
 ) -> FsResult<NodeStatus> {
+    emit_remote_dispatch(ctx, node.unique_id());
     let result = execute_remote_node_inner(node, ctx, task_result);
     match ctx.adapter_for(node) {
         Ok(adapter) => crate::materialize::end_node_transaction(&adapter, node.unique_id(), result),
