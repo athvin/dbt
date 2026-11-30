@@ -111,8 +111,11 @@ For ordinary SQL models, data tests and unit tests on the standalone remote exec
 path, add `taskdispatch` to the `--show` list. A `task_dispatch` record is
 emitted as the blocking worker begins executing the node. Its `content`
 contains the node's unique ID. Its trace ID and `time_unix_nano` place it
-within the invocation. Use these records to measure dispatch after thread
-contention. A skipped node has no execution dispatch. Microbatch, cache-reuse
+within the invocation. A matching `task_worker_complete` record is emitted
+inside the same blocking operation after remote work and transaction cleanup
+return, including an ordinary error. The enclosing run span may end later,
+after the thread is available to other work. The run result gives the final
+verdict. An interrupted operation can have an unmatched dispatch. A skipped node has no execution dispatch. Microbatch, cache-reuse
 and sidecar execution use separate paths.
 
 ## DuckLake table layout
