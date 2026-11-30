@@ -47,8 +47,20 @@
 //! macro path does carry `State`, so sized models work; this fallback only ever
 //! degrades toward persistent, never mis-sizes.
 
+
+//!
+//! Set `DBT_ENGINE_EXPERIMENTAL_DUCKFLEET_CLIENT_TIMING=1` to emit
+//! `duckfleet_transport` show results. With `--otel-file-name run.jsonl`
+//! their JSON content is available in the dbt trace. Open records carry the
+//! invocation, node, session and retry count. Query records carry the gateway
+//! request and session IDs, local elapsed microseconds to headers, first
+//! nonempty body read, first decoded batch when fetched and completion after
+//! consumption. Open time belongs to the session once. Gateway queue and
+//! engine intervals lie inside the client's request interval.
+
 mod groups;
 mod results;
+mod timing;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -116,6 +128,7 @@ pub struct DuckFleetSidecarClient {
     // A parked compile handle can outlive execution on another thread (athvin/duck-fleet#327).
     handle_counts: Mutex<HashMap<SessionKey, usize>>,
     session_tags: JsonMap<String, JsonValue>,
+    client_timing: bool,
     // Only send verdicts for executions opened by this authenticated gateway client.
     result_runs: Mutex<HashMap<(String, String), results::NodeExecution>>,
     /// Resolved per-node `meta.platform` for the first open and any reconnect.
@@ -183,6 +196,7 @@ impl DuckFleetSidecarClient {
             sessions: Mutex::new(HashMap::new()),
             handle_counts: Mutex::new(HashMap::new()),
             session_tags,
+            client_timing: dbt_flags::DUCKFLEET_CLIENT_TIMING.enabled(),
             result_runs: Mutex::new(HashMap::new()),
             pending_platform: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
@@ -225,11 +239,37 @@ impl DuckFleetSidecarClient {
         invocation: &str,
         run: Option<&str>,
     ) -> AdapterResult<String> {
-        let mut body = session_open_body(connection_name, platform.clone(), invocation, run);
-        merge_session_tags(&mut body, &self.session_tags);
-        self.bind_group(&platform, &mut body)?;
+        let observation = self.client_timing.then(timing::Clock::new);
+        let mut attempts = 0_u32;
+        let mut first_attempt_us = None;
+        let result = (|| {
+            let mut body = session_open_body(connection_name, platform.clone(), invocation, run);
+            merge_session_tags(&mut body, &self.session_tags);
+            self.bind_group(&platform, &mut body)?;
+            first_attempt_us = observation.as_ref().map(timing::Clock::elapsed_us);
+            self.try_open_session(body, &mut attempts)
+        })();
+        if let Some(clock) = observation {
+            let last_observed = if result.is_ok() {
+                "session_ready"
+            } else if attempts > 0 {
+                "open_attempt"
+            } else {
+                "setup"
+            };
+            clock.emit(clock.elapsed_us(), json!({
+                "operation": "session_open", "node": connection_name, "invocation": invocation,
+                "session": result.as_ref().ok(), "ok": result.is_ok(), "complete": result.is_ok(),
+                "last_observed": last_observed, "attempts": attempts, "first_attempt_us": first_attempt_us
+            }));
+        }
+        result
+    }
+
+    fn try_open_session(&self, body: JsonValue, attempts: &mut u32) -> AdapterResult<String> {
         let started = Instant::now();
         loop {
+            *attempts += 1;
             match self
                 .agent
                 .post(self.url("/v1/sessions"))
@@ -367,8 +407,36 @@ impl DuckFleetSidecarClient {
         sql: &str,
         fetch: bool,
     ) -> AdapterResult<Option<RecordBatch>> {
+        let observation = self.client_timing.then(timing::Clock::new);
+        let request = Uuid::new_v4().to_string();
+        let result = self.read_query(session_id, &request, sql, fetch, observation.as_ref());
+        if let Some(clock) = observation {
+            let complete = result.is_ok() && !clock.read_error.get();
+            let last_observed = if complete {
+                "consumed"
+            } else {
+                clock.last_received()
+            };
+            clock.emit(clock.elapsed_us(), json!({
+                "operation": "query", "session": session_id, "request": request,
+                "fetch": fetch, "ok": result.is_ok(), "complete": complete, "last_observed": last_observed,
+                "headers_us": clock.headers_us, "first_body_us": clock.first_body_us,
+                "first_batch_us": clock.first_batch_us, "bytes": clock.bytes, "read_error": clock.read_error
+            }));
+        }
+        result
+    }
+
+    fn read_query(
+        &self,
+        session_id: &str,
+        request: &str,
+        sql: &str,
+        fetch: bool,
+        observation: Option<&timing::Clock>,
+    ) -> AdapterResult<Option<RecordBatch>> {
         let body = json!({
-            "request_id": Uuid::new_v4().to_string(),
+            "request_id": request,
             "sql": sql,
             "parameters": [],
             "context": {},
@@ -380,18 +448,33 @@ impl DuckFleetSidecarClient {
             .header("Content-Type", "application/json")
             .send_json(body)
             .map_err(transport_error)?;
+        if let Some(clock) = observation {
+            clock.headers_us.set(Some(clock.elapsed_us()));
+        }
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(read_failure(status, resp).into_adapter_error());
         }
+        let reader = resp.into_body().into_reader();
+        match observation {
+            Some(clock) => {
+                Self::consume_query(timing::BodyReader { reader, clock }, fetch, Some(clock))
+            }
+            None => Self::consume_query(reader, fetch, None),
+        }
+    }
+
+    fn consume_query(
+        mut reader: impl Read,
+        fetch: bool,
+        clock: Option<&timing::Clock>,
+    ) -> AdapterResult<Option<RecordBatch>> {
         if !fetch {
             // Drain and drop the body so the connection is reusable.
-            let mut reader = resp.into_body().into_reader();
             let mut sink = Vec::new();
             let _ = reader.read_to_end(&mut sink);
             return Ok(None);
         }
-        let reader = resp.into_body().into_reader();
         let stream = arrow_ipc::reader::StreamReader::try_new(reader, None).map_err(|e| {
             AdapterError::new(
                 AdapterErrorKind::Arrow,
@@ -401,12 +484,18 @@ impl DuckFleetSidecarClient {
         let schema: SchemaRef = stream.schema();
         let mut batches = Vec::new();
         for batch in stream {
-            batches.push(batch.map_err(|e| {
+            let batch = batch.map_err(|e| {
                 AdapterError::new(
                     AdapterErrorKind::Arrow,
                     format!("DuckFleet: Arrow decode error: {e}"),
                 )
-            })?);
+            })?;
+            if batches.is_empty()
+                && let Some(clock) = clock
+            {
+                clock.first_batch_us.set(Some(clock.elapsed_us()));
+            }
+            batches.push(batch);
         }
         let combined = arrow::compute::concat_batches(&schema, &batches).map_err(|e| {
             AdapterError::new(
