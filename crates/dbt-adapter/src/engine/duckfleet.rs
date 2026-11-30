@@ -47,7 +47,6 @@
 //! macro path does carry `State`, so sized models work; this fallback only ever
 //! degrades toward persistent, never mis-sizes.
 
-
 //!
 //! Set `DBT_ENGINE_EXPERIMENTAL_DUCKFLEET_CLIENT_TIMING=1` to emit
 //! `duckfleet_transport` show results. With `--otel-file-name run.jsonl`
@@ -56,7 +55,8 @@
 //! request and session IDs, local elapsed microseconds to headers, first
 //! nonempty body read, first decoded batch when fetched and completion after
 //! consumption. Open time belongs to the session once. Gateway queue and
-//! engine intervals lie inside the client's request interval.
+//! engine intervals lie inside the client's request interval. A session close records
+//! its reason and, when a thread rebinds its handle, the incoming node.
 
 mod groups;
 mod results;
@@ -107,6 +107,13 @@ enum SessionKey {
 }
 
 impl SessionKey {
+    fn connection_name(&self) -> &str {
+        match self {
+            Self::Node(node) => node,
+            Self::Catalog | Self::Worker(_) => "dbt",
+        }
+    }
+
     fn for_connection(node: Option<String>) -> Self {
         match node.filter(|name| !name.is_empty()) {
             Some(name) => Self::Node(name),
@@ -317,13 +324,24 @@ impl DuckFleetSidecarClient {
         }
     }
 
-    fn close_session_id(&self, session_id: &str) {
-        // Best-effort: a close failure only means the gateway will reap it on idle.
-        let _ = self
+    fn close_session_id(&self, session_id: &str, reason: &str, incoming: Option<&SessionKey>) {
+        // Closing remains best-effort. The observation records whether the gateway acknowledged it.
+        let observation = self.client_timing.then(timing::Clock::new);
+        let result = self
             .agent
             .delete(self.url(&format!("/v1/sessions/{session_id}")))
             .header("Authorization", &self.auth_header)
             .call();
+        if let Some(clock) = observation {
+            let status = result.as_ref().ok().map(|r| r.status());
+            let ok = status.is_some_and(|s| s.is_success());
+            clock.emit(clock.elapsed_us(), json!({
+                "operation": "session_close", "session": session_id, "invocation": self.current_invocation_id(),
+                "reason": reason, "incoming_node": incoming.map(SessionKey::connection_name),
+                "http_status": status.map(|s| s.as_u16()), "complete": ok, "ok": ok,
+                "last_observed": if status.is_some() { "close_response" } else { "close_attempt" }
+            }));
+        }
     }
 
     /// Get the open session for `key`, opening one (sized from any pending
@@ -355,7 +373,7 @@ impl DuckFleetSidecarClient {
         if let Some(existing) = sessions.get(key) {
             let existing = existing.clone();
             drop(sessions);
-            self.close_session_id(&session_id);
+            self.close_session_id(&session_id, "duplicate_open", None);
             return Ok(existing);
         }
         let session = DuckFleetSession {
@@ -545,20 +563,24 @@ impl DuckFleetSidecarClient {
         }
     }
 
-    fn bind(self: &Arc<Self>, key: SessionKey) -> DuckFleetConnection {
+    fn retain(&self, key: &SessionKey) {
         *self
             .handle_counts
             .lock()
             .unwrap()
             .entry(key.clone())
             .or_default() += 1;
+    }
+
+    fn bind(self: &Arc<Self>, key: SessionKey) -> DuckFleetConnection {
+        self.retain(&key);
         DuckFleetConnection {
             client: Arc::clone(self),
             key,
         }
     }
 
-    fn release(&self, key: &SessionKey) {
+    fn release(&self, key: &SessionKey, incoming: Option<&SessionKey>) {
         let session = {
             let mut handles = self.handle_counts.lock().unwrap();
             let count = handles
@@ -575,7 +597,15 @@ impl DuckFleetSidecarClient {
         };
         if let Some(session) = session {
             let _execution = session.execution.lock().unwrap();
-            self.close_session_id(&session.id);
+            self.close_session_id(
+                &session.id,
+                if incoming.is_some() {
+                    "rebind"
+                } else {
+                    "last_handle"
+                },
+                incoming,
+            );
         }
     }
 }
@@ -659,7 +689,7 @@ impl SidecarClient for DuckFleetSidecarClient {
         };
         for session in sessions {
             let _execution = session.execution.lock().unwrap();
-            self.close_session_id(&session.id);
+            self.close_session_id(&session.id, "shutdown", None);
         }
         self.release_groups();
         Ok(())
@@ -765,7 +795,10 @@ impl Connection for DuckFleetConnection {
     fn update_node_id(&mut self, node_id: Option<String>) {
         let key = SessionKey::for_connection(node_id);
         if key != self.key {
-            *self = self.client.bind(key);
+            // Transfer the handle exactly as bind followed by dropping the previous handle.
+            self.client.retain(&key);
+            let previous = std::mem::replace(&mut self.key, key);
+            self.client.release(&previous, Some(&self.key));
         }
     }
 
@@ -954,7 +987,7 @@ impl Statement for DuckFleetStatement {
 
 impl Drop for DuckFleetConnection {
     fn drop(&mut self) {
-        self.client.release(&self.key);
+        self.client.release(&self.key, None);
     }
 }
 
