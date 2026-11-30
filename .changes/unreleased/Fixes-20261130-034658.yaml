@@ -1,0 +1,7 @@
+kind: Fixes
+body: Keep an active DuckFleet model transaction open when another dbt thread releases its handle for the same node.
+time: 2026-11-30T03:46:58.695564-05:00
+custom:
+    author: athvin
+    issue: ""
+    project: dbt-core

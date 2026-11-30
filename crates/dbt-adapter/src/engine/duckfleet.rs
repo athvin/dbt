@@ -32,13 +32,9 @@
 //! layer has no per-node connection object to hang a session off of; the client
 //! is the only place that sees every `ctx`. Approach (b) would require the
 //! sidecar engine to participate in `resolve_connection_config`/`fingerprint`,
-//! which it does not. Keying the registry by `node_id` is also a natural fit for
-//! how a materialization runs: dbt materializes one model per worker thread, so
-//! every `execute(ctx)` for that model carries the same `node_id` and lands on
-//! the same gateway session; `COMMIT`/`ROLLBACK` (routed through the
-//! [`DuckFleetConnection`]) hit that same session; and when the thread's cached
-//! connection is reused for the next model, [`DuckFleetConnection::update_node_id`]
-//! closes the previous node's session (freeing its worker/isolated pod).
+//! which it does not. The registry routes execution and transaction control to
+//! the same node session. Compile and execution threads can both hold a handle
+//! for that node. Rebinding or dropping the last handle releases its worker.
 //!
 //! The compute for a node is captured in [`SidecarClient::new_connection`], which
 //! receives the minijinja `State` (and thus the model's `config.meta.platform`);
@@ -117,6 +113,8 @@ pub struct DuckFleetSidecarClient {
     /// A dbt node, an anonymous worker connection, or the catalog reader.
     /// Each physical session accepts one outstanding statement.
     sessions: Mutex<HashMap<SessionKey, DuckFleetSession>>,
+    // A parked compile handle can outlive execution on another thread (athvin/duck-fleet#327).
+    handle_counts: Mutex<HashMap<SessionKey, usize>>,
     session_tags: JsonMap<String, JsonValue>,
     // Only send verdicts for executions opened by this authenticated gateway client.
     result_runs: Mutex<HashMap<(String, String), results::NodeExecution>>,
@@ -183,6 +181,7 @@ impl DuckFleetSidecarClient {
             auth_header,
             agent,
             sessions: Mutex::new(HashMap::new()),
+            handle_counts: Mutex::new(HashMap::new()),
             session_tags,
             result_runs: Mutex::new(HashMap::new()),
             pending_platform: Mutex::new(HashMap::new()),
@@ -457,9 +456,34 @@ impl DuckFleetSidecarClient {
         }
     }
 
-    /// Close a node's gateway session (freeing its worker/isolated pod), if open.
-    fn close_node(&self, key: &SessionKey) {
-        let session = { self.sessions.lock().unwrap().remove(key) };
+    fn bind(self: &Arc<Self>, key: SessionKey) -> DuckFleetConnection {
+        *self
+            .handle_counts
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default() += 1;
+        DuckFleetConnection {
+            client: Arc::clone(self),
+            key,
+        }
+    }
+
+    fn release(&self, key: &SessionKey) {
+        let session = {
+            let mut handles = self.handle_counts.lock().unwrap();
+            let count = handles
+                .get_mut(key)
+                .expect("releasing a registered DuckFleet handle");
+            *count -= 1;
+            if *count > 0 {
+                return;
+            }
+            handles.remove(key);
+            // Detach under the same lock as the count. A new borrower can then
+            // open a fresh session while the previous one closes over HTTP.
+            self.sessions.lock().unwrap().remove(key)
+        };
         if let Some(session) = session {
             let _execution = session.execution.lock().unwrap();
             self.close_session_id(&session.id);
@@ -501,10 +525,7 @@ impl SidecarClient for DuckFleetSidecarClient {
                 "DuckFleet client was dropped before a connection could be made",
             )
         })?;
-        Ok(Box::new(DuckFleetConnection {
-            client,
-            key: SessionKey::for_connection(node_id),
-        }))
+        Ok(Box::new(client.bind(SessionKey::for_connection(node_id))))
     }
 
     fn note_compute(&self, node_id: Option<&str>, state: Option<&State>) {
@@ -626,11 +647,8 @@ impl SidecarClient for DuckFleetSidecarClient {
     }
 }
 
-/// The thin connection handle dbt caches thread-local. Execution and
-/// introspection go through the engine → [`DuckFleetSidecarClient`]; this type
-/// exists to carry transaction control (`commit`/`rollback`), cancellation, and
-/// — crucially — to close a node's gateway session when the thread moves on to
-/// the next node or the connection is dropped.
+/// The thread-local connection routes transaction control and cancellation to
+/// its node. Statements retain a handle until they are dropped.
 struct DuckFleetConnection {
     client: Arc<DuckFleetSidecarClient>,
     key: SessionKey,
@@ -650,8 +668,7 @@ impl Connection for DuckFleetConnection {
         // the `conn.new_statement()` paths dbt uses (notably `dbt show` and
         // ad-hoc queries) run on the same gateway session as the node's work.
         Ok(Box::new(DuckFleetStatement {
-            client: Arc::clone(&self.client),
-            key: self.key.clone(),
+            connection: self.client.bind(self.key.clone()),
             sql: None,
         }))
     }
@@ -659,10 +676,7 @@ impl Connection for DuckFleetConnection {
     fn update_node_id(&mut self, node_id: Option<String>) {
         let key = SessionKey::for_connection(node_id);
         if key != self.key {
-            // The thread's cached connection is being reused for a different node;
-            // close the previous node's session so its worker/isolated pod is freed.
-            self.client.close_node(&self.key);
-            self.key = key;
+            *self = self.client.bind(key);
         }
     }
 
@@ -735,8 +749,7 @@ fn not_supported(what: &str) -> adbc_core::error::Error {
 /// paths that reach here do not bind; seeds load via the adapter's bound-INSERT
 /// path, not this).
 struct DuckFleetStatement {
-    client: Arc<DuckFleetSidecarClient>,
-    key: SessionKey,
+    connection: DuckFleetConnection,
     sql: Option<String>,
 }
 
@@ -749,10 +762,12 @@ impl DuckFleetStatement {
             )
         })?;
         let session = self
+            .connection
             .client
-            .session_for(&self.key)
+            .session_for(&self.connection.key)
             .map_err(adapter_to_adbc)?;
-        self.client
+        self.connection
+            .client
             .run_session(&session, &sql, fetch)
             .map_err(adapter_to_adbc)
     }
@@ -816,8 +831,7 @@ impl Statement for DuckFleetStatement {
     }
 
     fn cancel(&mut self) -> adbc_core::error::Result<()> {
-        self.client.cancel_node(&self.key);
-        Ok(())
+        self.connection.cancel()
     }
 
     // dbt sets context options (node id, phase, metadata, fetch, telemetry) on the
@@ -851,9 +865,7 @@ impl Statement for DuckFleetStatement {
 
 impl Drop for DuckFleetConnection {
     fn drop(&mut self) {
-        // Closing the connection closes its gateway session, which rolls back any
-        // uncommitted work — matching the gateway's own close semantics.
-        self.client.close_node(&self.key);
+        self.client.release(&self.key);
     }
 }
 
@@ -1095,6 +1107,35 @@ mod tests {
             id: id.to_string(),
             execution: Arc::new(Mutex::new(false)),
         }
+    }
+
+    #[test]
+    fn compile_handle_reuse_keeps_the_execution_transaction_alive() {
+        let client = DuckFleetSidecarClient::new("http://127.0.0.1:0", "fixture");
+        let node = "model.fixture.pivot";
+        let mut compile = client.new_connection(None, Some(node.into())).unwrap();
+        let mut execute = client.new_connection(None, Some(node.into())).unwrap();
+        let statement = execute.new_statement().unwrap();
+        let physical = session("execution");
+        *physical.execution.lock().unwrap() = true;
+        client
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(SessionKey::Node(node.into()), physical);
+
+        compile.update_node_id(Some("model.fixture.other".into()));
+        assert_eq!(client.session_transaction_open(Some(node)), Some(true));
+        drop(execute);
+        assert_eq!(client.session_transaction_open(Some(node)), Some(true));
+        drop(statement);
+        assert!(
+            !client
+                .sessions
+                .lock()
+                .unwrap()
+                .contains_key(&SessionKey::Node(node.into()))
+        );
     }
 
     #[test]
