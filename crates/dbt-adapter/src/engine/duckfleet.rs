@@ -327,18 +327,27 @@ impl DuckFleetSidecarClient {
     fn close_session_id(&self, session_id: &str, reason: &str, incoming: Option<&SessionKey>) {
         // Closing remains best-effort. The observation records whether the gateway acknowledged it.
         let observation = self.client_timing.then(timing::Clock::new);
-        let result = self
+        let mut result = self
             .agent
             .delete(self.url(&format!("/v1/sessions/{session_id}")))
             .header("Authorization", &self.auth_header)
             .call();
         if let Some(clock) = observation {
             let status = result.as_ref().ok().map(|r| r.status());
-            let ok = status.is_some_and(|s| s.is_success());
+            let closed = result
+                .as_mut()
+                .ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| {
+                    let body: JsonValue =
+                        serde_json::from_reader(r.body_mut().as_reader().take(4096)).ok()?;
+                    body.get("closed")?.as_bool()
+                });
+            let ok = closed == Some(true);
             clock.emit(clock.elapsed_us(), json!({
                 "operation": "session_close", "session": session_id, "invocation": self.current_invocation_id(),
                 "reason": reason, "incoming_node": incoming.map(SessionKey::connection_name),
-                "http_status": status.map(|s| s.as_u16()), "complete": ok, "ok": ok,
+                "http_status": status.map(|s| s.as_u16()), "closed": closed, "complete": ok, "ok": ok,
                 "last_observed": if status.is_some() { "close_response" } else { "close_attempt" }
             }));
         }
