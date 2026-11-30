@@ -248,13 +248,19 @@ impl DuckFleetSidecarClient {
     ) -> AdapterResult<String> {
         let observation = self.client_timing.then(timing::Clock::new);
         let mut attempts = 0_u32;
+        let mut attempt_intervals = Vec::new();
         let mut first_attempt_us = None;
         let result = (|| {
             let mut body = session_open_body(connection_name, platform.clone(), invocation, run);
             merge_session_tags(&mut body, &self.session_tags);
             self.bind_group(&platform, &mut body)?;
             first_attempt_us = observation.as_ref().map(timing::Clock::elapsed_us);
-            self.try_open_session(body, &mut attempts)
+            self.try_open_session(
+                body,
+                &mut attempts,
+                observation.as_ref(),
+                &mut attempt_intervals,
+            )
         })();
         if let Some(clock) = observation {
             let last_observed = if result.is_ok() {
@@ -267,26 +273,46 @@ impl DuckFleetSidecarClient {
             clock.emit(clock.elapsed_us(), json!({
                 "operation": "session_open", "node": connection_name, "invocation": invocation,
                 "session": result.as_ref().ok(), "ok": result.is_ok(), "complete": result.is_ok(),
-                "last_observed": last_observed, "attempts": attempts, "first_attempt_us": first_attempt_us
+                "last_observed": last_observed, "attempts": attempts, "first_attempt_us": first_attempt_us,
+                "attempt_intervals": attempt_intervals
             }));
         }
         result
     }
 
-    fn try_open_session(&self, body: JsonValue, attempts: &mut u32) -> AdapterResult<String> {
+    fn try_open_session(
+        &self,
+        body: JsonValue,
+        attempts: &mut u32,
+        clock: Option<&timing::Clock>,
+        intervals: &mut Vec<JsonValue>,
+    ) -> AdapterResult<String> {
         let started = Instant::now();
         loop {
             *attempts += 1;
-            match self
+            let begin_us = clock.map(timing::Clock::elapsed_us);
+            let result = self
                 .agent
                 .post(self.url("/v1/sessions"))
                 .header("Authorization", &self.auth_header)
                 .header("Content-Type", "application/json")
-                .send_json(body.clone())
-            {
+                .send_json(body.clone());
+            // The end marks receipt of headers or return of a transport error.
+            // A gap before the next interval includes the adapter's retry delay.
+            let end_us = clock.map(timing::Clock::elapsed_us);
+            let mut record = |status: Option<u16>, outcome: &str, will_retry: bool| {
+                if let (Some(begin_us), Some(end_us)) = (begin_us, end_us) {
+                    intervals.push(
+                        json!({"begin_us": begin_us, "end_us": end_us, "http_status": status,
+                                          "outcome": outcome, "will_retry": will_retry}),
+                    );
+                }
+            };
+            match result {
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     if (200..300).contains(&status) {
+                        record(Some(status), "response_headers", false);
                         let parsed = resp.body_mut().read_json::<JsonValue>().map_err(|e| {
                             AdapterError::new(
                                 AdapterErrorKind::Driver,
@@ -305,7 +331,21 @@ impl DuckFleetSidecarClient {
                         return Ok(session_id.to_string());
                     }
                     let failure = read_failure(status, resp);
-                    if failure.waitable_on_open() && started.elapsed().as_secs() < OPEN_RETRY_SECS {
+                    let retry =
+                        failure.waitable_on_open() && started.elapsed().as_secs() < OPEN_RETRY_SECS;
+                    // Only report recognized protocol values. Error text and unknown
+                    // codes may contain data supplied by a server or intermediary.
+                    let outcome = match failure.kind.as_deref() {
+                        Some("capacity") => "capacity",
+                        Some("draining") => "draining",
+                        Some("starting") => "starting",
+                        Some("not_placeable") => "not_placeable",
+                        Some("unauthorized") => "unauthorized",
+                        Some("forbidden") => "forbidden",
+                        _ => "http_error",
+                    };
+                    record(Some(status), outcome, retry);
+                    if retry {
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
@@ -314,7 +354,9 @@ impl DuckFleetSidecarClient {
                 Err(err) => {
                     // Transport failure: unknown outcome. Keep waiting out a placing
                     // session (the pod may still be coming up) until the budget is spent.
-                    if started.elapsed().as_secs() < OPEN_RETRY_SECS {
+                    let retry = started.elapsed().as_secs() < OPEN_RETRY_SECS;
+                    record(None, "transport_error", retry);
+                    if retry {
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
