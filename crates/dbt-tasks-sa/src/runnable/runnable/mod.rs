@@ -538,20 +538,23 @@ impl Task for RunTask {
                                 let (status, result) = run_blocking_task_operation(move || {
                                     let unit_test =
                                         node_inner.as_any().downcast_ref::<DbtUnitTest>().unwrap();
-                                    emit_remote_dispatch(&ctx_inner, unit_test.unique_id());
-                                    let result = execute_unit_test_remote(
-                                        unit_test,
-                                        &ctx_inner,
-                                        &task_result_inner,
-                                    );
-                                    match ctx_inner.adapter_for(unit_test) {
-                                        Ok(adapter) => crate::materialize::end_node_transaction(
-                                            &adapter,
-                                            unit_test.unique_id(),
-                                            result,
-                                        ),
-                                        Err(_) => result,
-                                    }
+                                    observe_remote_worker(&ctx_inner, unit_test.unique_id(), || {
+                                        let result = execute_unit_test_remote(
+                                            unit_test,
+                                            &ctx_inner,
+                                            &task_result_inner,
+                                        );
+                                        match ctx_inner.adapter_for(unit_test) {
+                                            Ok(adapter) => {
+                                                crate::materialize::end_node_transaction(
+                                                    &adapter,
+                                                    unit_test.unique_id(),
+                                                    result,
+                                                )
+                                            }
+                                            Err(_) => result,
+                                        }
+                                    })
                                 })
                                 .await??;
                                 if let Some(result) = result {
@@ -1411,19 +1414,24 @@ fn lake_compute_execution_path(
     }
 }
 
-// Call from inside the blocking worker. Runnable nodes can wait for a worker
-// after the visitor opens the run span.
-fn emit_remote_dispatch(ctx: &TaskRunnerCtx, unique_id: &str) {
-    if ctx.inner.arg.io.should_show(ShowOptions::TaskDispatch) {
+// The async run span can remain open after the blocking worker returns.
+fn observe_remote_worker<T>(ctx: &TaskRunnerCtx, unique_id: &str, work: impl FnOnce() -> T) -> T {
+    if !ctx.inner.arg.io.should_show(ShowOptions::TaskDispatch) {
+        return work();
+    }
+    let record = |kind, title| {
         emit_info_event(
-            ShowResult::new_text(
-                unique_id.to_owned(),
-                "task_dispatch",
-                "Remote node execution dispatch",
-            ),
+            ShowResult::new_text(unique_id.to_owned(), kind, title),
             None,
         );
-    }
+    };
+    record("task_dispatch", "Remote node execution dispatch");
+    let result = work();
+    record(
+        "task_worker_complete",
+        "Remote node worker operation completed",
+    );
+    result
 }
 
 fn execute_remote_node(
@@ -1431,12 +1439,15 @@ fn execute_remote_node(
     ctx: &TaskRunnerCtx,
     task_result: &TaskResult,
 ) -> FsResult<NodeStatus> {
-    emit_remote_dispatch(ctx, node.unique_id());
-    let result = execute_remote_node_inner(node, ctx, task_result);
-    match ctx.adapter_for(node) {
-        Ok(adapter) => crate::materialize::end_node_transaction(&adapter, node.unique_id(), result),
-        Err(_) => result,
-    }
+    observe_remote_worker(ctx, node.unique_id(), || {
+        let result = execute_remote_node_inner(node, ctx, task_result);
+        match ctx.adapter_for(node) {
+            Ok(adapter) => {
+                crate::materialize::end_node_transaction(&adapter, node.unique_id(), result)
+            }
+            Err(_) => result,
+        }
+    })
 }
 
 fn execute_remote_node_inner(
