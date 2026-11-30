@@ -98,6 +98,15 @@ The adapter renews each live group lease every 20 seconds and releases it on
 shutdown. If dbt exits unexpectedly, the lease expires after 60 seconds.
 A group also retires after 60 idle seconds between members.
 
+### Inspect the selected execution plan
+
+Add `--show schedule taskgraph --otel-file-name plan.jsonl` to a dbt build.
+The schedule lists selected nodes and any unselected frontier dependencies.
+The `task_graph` event in `logs/plan.jsonl` records each task’s graph index,
+operation, phase, dbt node IDs and prerequisite indices before execution.
+Follow the prerequisite indices to see which blocking tests must finish
+before a model can run. Use `run_results.json` for the final outcomes.
+
 ## DuckLake table layout
 
 With DuckDB 2.0.1 and DuckLake, table and incremental SQL models can declare an
